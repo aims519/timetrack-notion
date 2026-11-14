@@ -10,6 +10,7 @@ import (
 
 	"github.com/aims519/timetrack-notion/internal/clierr"
 	"github.com/aims519/timetrack-notion/internal/notion"
+	"github.com/aims519/timetrack-notion/internal/store"
 )
 
 // A tombstoned entry trashes its page rather than updating it, and one with no page in Notion
@@ -206,7 +207,7 @@ func TestHandleSyncError(t *testing.T) {
 	tests := []struct {
 		name      string
 		err       error
-		wantState string           // when the run carries on
+		wantState Status           // when the run carries on
 		wantCode  clierr.ErrorCode // when the run stops
 	}{
 		// Only reaches handleSyncError once its retries are spent, so it's recorded for next run
@@ -223,7 +224,7 @@ func TestHandleSyncError(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := handleSyncError(tc.err)
+			got, err := handleSyncError(store.Entry{}, tc.err)
 
 			if tc.wantCode != "" {
 				checkCode(t, err, tc.wantCode)

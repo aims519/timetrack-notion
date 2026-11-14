@@ -1,5 +1,12 @@
 package output
 
+import (
+	"fmt"
+	"io"
+	"text/tabwriter"
+	"time"
+)
+
 type SyncResultState string
 
 const (
@@ -25,21 +32,23 @@ type SyncResultError struct {
 
 // SyncResult. Build using the constructors below
 type SyncResult struct {
-	EntryID string           `json:"entry_id"`
-	State   SyncResultState  `json:"state"`
-	Error   *SyncResultError `json:"error"`
+	EntryID        string           `json:"entry_id"`
+	State          SyncResultState  `json:"state"`
+	Error          *SyncResultError `json:"error"`
+	Label          string           `json:"-"`
+	ElapsedMinutes *int             `json:"-"`
 }
 
-func NewSyncedResult(entryID string) SyncResult {
-	return SyncResult{EntryID: entryID, State: SyncResultSynced, Error: nil}
+func NewSyncedResult(entryID, label string, elapsedMinutes *int) SyncResult {
+	return SyncResult{EntryID: entryID, State: SyncResultSynced, Error: nil, Label: label, ElapsedMinutes: elapsedMinutes}
 }
 
-func NewFailedResult(entryID string, errorCode SyncErrorCode, errorMessage string) SyncResult {
-	return SyncResult{EntryID: entryID, State: SyncResultFailed, Error: &SyncResultError{Code: errorCode, Message: errorMessage}}
+func NewFailedResult(entryID, label string, errorCode SyncErrorCode, errorMessage string) SyncResult {
+	return SyncResult{EntryID: entryID, State: SyncResultFailed, Error: &SyncResultError{Code: errorCode, Message: errorMessage}, Label: label}
 }
 
-func NewBlockedResult(entryID string, errorCode SyncErrorCode, errorMessage string) SyncResult {
-	return SyncResult{EntryID: entryID, State: SyncResultBlocked, Error: &SyncResultError{Code: errorCode, Message: errorMessage}}
+func NewBlockedResult(entryID, label string, errorCode SyncErrorCode, errorMessage string) SyncResult {
+	return SyncResult{EntryID: entryID, State: SyncResultBlocked, Error: &SyncResultError{Code: errorCode, Message: errorMessage}, Label: label}
 }
 
 type SyncSummaryCounts struct {
@@ -75,4 +84,44 @@ func NewSyncDoc(r []SyncResult, waitingCount int, stillBlockedCount int, w []War
 	summary := SyncSummaryCounts{Synced: synced, Failed: failed, Blocked: blocked, Waiting: waitingCount, StillBlocked: stillBlockedCount}
 
 	return SyncDoc{BaseSchema: BaseSchema{SchemaVersion}, Results: ensureNotNil(r), Summary: summary, Warnings: ensureNotNil(w)}
+}
+
+func (s SyncDoc) WriteTable(w io.Writer, loc *time.Location) error {
+	tabW := tabwriter.NewWriter(w, 0, 0, 3, ' ', tabwriter.TabIndent)
+
+	// synced
+	for _, r := range s.Results {
+		if r.State != SyncResultSynced {
+			continue
+		}
+
+		var minutes int
+		if r.ElapsedMinutes != nil {
+			minutes = *r.ElapsedMinutes
+		}
+		_, _ = fmt.Fprintf(tabW, "%s\t%q\t%s\n", SyncResultSynced, r.Label, formatMinutes(minutes))
+	}
+
+	// failed
+	for _, r := range s.Results {
+		if r.State != SyncResultFailed {
+			continue
+		}
+
+		_, _ = fmt.Fprintf(tabW, "%s\t%q\t%s\n", SyncResultFailed, r.Label, r.Error.Message)
+	}
+
+	// blocked
+	for _, r := range s.Results {
+		if r.State != SyncResultBlocked {
+			continue
+		}
+
+		_, _ = fmt.Fprintf(tabW, "%s\t%q\t%s\n", SyncResultBlocked, r.Label, r.Error.Message)
+	}
+
+	_, _ = fmt.Fprintf(tabW, "\nsynced %d · failed %d · blocked %d · waiting %d\n",
+		s.Summary.Synced, s.Summary.Failed, s.Summary.Blocked, s.Summary.Waiting)
+
+	return tabW.Flush()
 }

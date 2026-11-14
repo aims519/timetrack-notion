@@ -13,7 +13,7 @@ func TestSyncDoc_Marshal_ResultsAlwaysAnArray(t *testing.T) {
 	}{
 		{name: "nil_results", results: nil},
 		{name: "empty_results", results: []SyncResult{}},
-		{name: "nonempty_results", results: []SyncResult{NewSyncedResult("1")}},
+		{name: "nonempty_results", results: []SyncResult{NewSyncedResult("1", "label", nil)}},
 	}
 
 	for _, tc := range tests {
@@ -34,9 +34,9 @@ func TestSyncDoc_Marshal_ResultsAlwaysAnArray(t *testing.T) {
 }
 
 func TestSyncDoc_Marshal_SummaryCountsCalculatedCorrectly(t *testing.T) {
-	syncedResults := []SyncResult{NewSyncedResult("1"), NewSyncedResult("2"), NewSyncedResult("3")}
-	failedResults := []SyncResult{NewFailedResult("4", SyncErrorCodeRateLimited, "rate limited"), NewFailedResult("5", SyncErrorCodeServerError, "server error happened")}
-	blockedResults := []SyncResult{NewBlockedResult("6", SyncErrorCodeTaskNotFound, "task not found")}
+	syncedResults := []SyncResult{NewSyncedResult("1", "label", nil), NewSyncedResult("2", "label", nil), NewSyncedResult("3", "label", nil)}
+	failedResults := []SyncResult{NewFailedResult("4", "label", SyncErrorCodeRateLimited, "rate limited"), NewFailedResult("5", "label", SyncErrorCodeServerError, "server error happened")}
+	blockedResults := []SyncResult{NewBlockedResult("6", "label", SyncErrorCodeTaskNotFound, "task not found")}
 
 	allResults := slices.Concat(syncedResults, failedResults, blockedResults)
 
@@ -85,9 +85,9 @@ func TestSyncDoc_Marshal_ErrorsCorrectlyNested(t *testing.T) {
 		wantState string
 		wantError map[string]any
 	}{
-		{"synced", NewSyncedResult("1"), "synced", nil},
-		{"failed", NewFailedResult("2", SyncErrorCodeRateLimited, "rate limited"), "failed", map[string]any{"code": "rate_limited", "message": "rate limited"}},
-		{"blocked", NewBlockedResult("3", SyncErrorCodeTaskNotFound, "task not found"), "blocked", map[string]any{"code": "task_not_found", "message": "task not found"}},
+		{"synced", NewSyncedResult("1", "label", nil), "synced", nil},
+		{"failed", NewFailedResult("2", "label", SyncErrorCodeRateLimited, "rate limited"), "failed", map[string]any{"code": "rate_limited", "message": "rate limited"}},
+		{"blocked", NewBlockedResult("3", "label", SyncErrorCodeTaskNotFound, "task not found"), "blocked", map[string]any{"code": "task_not_found", "message": "task not found"}},
 	}
 
 	for _, tc := range tests {

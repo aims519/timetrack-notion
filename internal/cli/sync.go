@@ -10,7 +10,9 @@ import (
 
 	"github.com/aims519/timetrack-notion/internal/clierr"
 	"github.com/aims519/timetrack-notion/internal/notion"
+	"github.com/aims519/timetrack-notion/internal/output"
 	"github.com/aims519/timetrack-notion/internal/sync"
+	"github.com/aims519/timetrack-notion/internal/timeparse"
 	"github.com/spf13/cobra"
 )
 
@@ -20,6 +22,10 @@ func newSyncCmd(a *app) *cobra.Command {
 		Use:   "sync",
 		Short: "sync local tracked entries with Notion",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			loc, err := timeparse.CurrentLocation()
+			if err != nil {
+				return err
+			}
 			// Allow CTRL+C to send a cancellation during a sync run
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -34,7 +40,13 @@ func newSyncCmd(a *app) *cobra.Command {
 			notionClient := notion.NewClient(a.notionBaseURL, token, a.notionHTTPClient)
 
 			retrySettings := sync.DefaultRetrySettings(rand.NewPCG(rand.Uint64(), rand.Uint64()))
-			return sync.Run(ctx, a.db, notionClient, &syncClock{}, lockFilePath, retrySettings)
+			results, err := sync.Run(ctx, a.db, notionClient, &syncClock{}, lockFilePath, retrySettings)
+			if err != nil {
+				return err
+			}
+
+			doc := output.NewSyncDoc(mapSyncResults(results), 0, 0, nil)
+			return output.Write(cmd.OutOrStdout(), cmd.ErrOrStderr(), *a.format, doc, loc)
 		},
 	}
 

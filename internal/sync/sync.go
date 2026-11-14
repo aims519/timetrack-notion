@@ -13,7 +13,7 @@ import (
 )
 
 // syncPendingEntry updates Notion with the details of a pending entry
-func syncPendingEntry(ctx context.Context, entriesDataSourceID string, e store.Entry, m notionEntryManager, clock clock) (syncResult, error) {
+func syncPendingEntry(ctx context.Context, entriesDataSourceID string, e store.Entry, m notionEntryManager, clock clock) (Result, error) {
 	// default title to description, else task name
 	var title string
 	var description string
@@ -29,7 +29,7 @@ func syncPendingEntry(ctx context.Context, entriesDataSourceID string, e store.E
 	if entryPageID == nil {
 		entryPage, found, err := m.FindEntryPage(ctx, entriesDataSourceID, "Local ID", e.ID)
 		if err != nil {
-			return syncResult{}, err
+			return Result{}, err
 		}
 		if found {
 			entryPageID = &entryPage.ID
@@ -39,7 +39,7 @@ func syncPendingEntry(ctx context.Context, entriesDataSourceID string, e store.E
 	// entries marked as deleted with no Notion page succeed
 	if entryPageID == nil && e.DeletedAt != nil {
 		syncedAt := clock.NowUTC()
-		return syncResultSuccess(entryPageID, syncedAt), nil
+		return syncResultSuccess(e, entryPageID, syncedAt), nil
 	}
 
 	var err error
@@ -51,65 +51,87 @@ func syncPendingEntry(ctx context.Context, entriesDataSourceID string, e store.E
 		entryPageID, err = createPage(ctx, m, entriesDataSourceID, title, description, e)
 	}
 	if err != nil {
-		return syncResult{}, err
+		return Result{}, err
 	}
 
 	// success case
 	syncedAt := clock.NowUTC()
-	return syncResultSuccess(entryPageID, syncedAt), nil
+	return syncResultSuccess(e, entryPageID, syncedAt), nil
 }
 
 // handleSyncError maps an error encountered during a sync operation to Notion to a syncResult,
 // which should then be used to update the entry in the database accordingly
-func handleSyncError(err error) (syncResult, error) {
+func handleSyncError(e store.Entry, err error) (Result, error) {
 	var tooManyReq *notion.TooManyRequestsError
 	if errors.As(err, &tooManyReq) {
 		// if this error gets here it must have failed its max retry attempts
 		// recorded as a failure to try again next run
-		return syncResultFailed(tooManyReq.Error()), nil
+		return syncResultFailed(e, ErrorCodeRateLimited, tooManyReq.Error()), nil
 	}
 
 	if errors.Is(err, context.Canceled) {
-		return syncResult{}, &clierr.Error{Code: clierr.Cancelled, Message: "sync run was cancelled", Cause: err}
+		return Result{}, &clierr.Error{Code: clierr.Cancelled, Message: "sync run was cancelled", Cause: err}
 	}
 
 	if errors.Is(err, notion.ErrDataSourceUnusable) {
-		return syncResult{}, err
+		return Result{}, err
 	}
 
 	var cliErr *clierr.Error
 	if errors.As(err, &cliErr) {
 		switch cliErr.Code {
 		case clierr.AccessDenied:
-			return syncResult{}, &clierr.Error{Code: clierr.AccessDenied, Message: "notion access denied, token invalid"}
+			return Result{}, &clierr.Error{Code: clierr.AccessDenied, Message: "notion access denied, token invalid"}
 		case clierr.Usage:
-			return syncResultBlocked(cliErr.Message), nil
+			return syncResultBlocked(e, ErrorCodeBadRequest, cliErr.Message), nil
 		case clierr.NotFound:
-			return syncResultBlocked(cliErr.Message), nil
+			return syncResultBlocked(e, ErrorCodeTaskNotFound, cliErr.Message), nil
 		case clierr.Offline:
-			return syncResult{}, &clierr.Error{Code: clierr.Offline, Message: "notion unresponsive"}
+			return Result{}, &clierr.Error{Code: clierr.Offline, Message: "notion unresponsive"}
 		default:
-			return syncResultFailed(cliErr.Error()), nil
+			return syncResultFailed(e, ErrorCodeServerError, cliErr.Error()), nil
 		}
 	}
 
-	return syncResultFailed(err.Error()), nil
+	return syncResultFailed(e, ErrorCodeServerError, err.Error()), nil
 }
 
-// syncResult represents the result of syncing a single local time entry
-type syncResult struct {
-	EntryPageID *string
-	Status      string
-	SyncedAt    *time.Time
-	SyncError   *string
+type Status string
+
+const (
+	StatusPending Status = "pending"
+	StatusBlocked Status = "blocked"
+	StatusFailed  Status = "failed"
+	StatusSynced  Status = "synced"
+)
+
+// Result represents the result of syncing a single local time entry
+type Result struct {
+	EntryPageID   *string
+	Entry         store.Entry
+	Status        Status
+	SyncedAt      *time.Time
+	SyncError     *string
+	SyncErrorCode *ErrorCode
 }
+
+type ErrorCode string
+
+const (
+	ErrorCodeRateLimited  ErrorCode = "rate_limited"
+	ErrorCodeServerError  ErrorCode = "server_error"
+	ErrorCodeTaskNotFound ErrorCode = "task_not_found"
+	ErrorCodeRowMissing   ErrorCode = "row_missing"
+	ErrorCodeBadRequest   ErrorCode = "bad_request"
+)
 
 // syncResultSuccess constructs a syncResult with status of 'synced', with appropriate
 // properties set
-func syncResultSuccess(entryPageID *string, syncedAt time.Time) syncResult {
-	return syncResult{
+func syncResultSuccess(entry store.Entry, entryPageID *string, syncedAt time.Time) Result {
+	return Result{
+		Entry:       entry,
 		EntryPageID: entryPageID,
-		Status:      "synced",
+		Status:      StatusSynced,
 		SyncedAt:    &syncedAt,
 		SyncError:   nil,
 	}
@@ -117,23 +139,27 @@ func syncResultSuccess(entryPageID *string, syncedAt time.Time) syncResult {
 
 // syncResultFailed constructs a syncResult with a status of 'failed', with appropriate
 // properties set
-func syncResultFailed(syncError string) syncResult {
-	return syncResult{
-		EntryPageID: nil,
-		Status:      "failed",
-		SyncedAt:    nil,
-		SyncError:   &syncError,
+func syncResultFailed(entry store.Entry, code ErrorCode, errorMsg string) Result {
+	return Result{
+		Entry:         entry,
+		EntryPageID:   nil,
+		Status:        StatusFailed,
+		SyncedAt:      nil,
+		SyncError:     &errorMsg,
+		SyncErrorCode: &code,
 	}
 }
 
 // syncResultFailed constructs a syncResult with a status of 'blocked', with appropriate
 // properties set
-func syncResultBlocked(syncError string) syncResult {
-	return syncResult{
-		EntryPageID: nil,
-		Status:      "blocked",
-		SyncedAt:    nil,
-		SyncError:   &syncError,
+func syncResultBlocked(entry store.Entry, code ErrorCode, errorMsg string) Result {
+	return Result{
+		Entry:         entry,
+		EntryPageID:   nil,
+		Status:        StatusBlocked,
+		SyncedAt:      nil,
+		SyncError:     &errorMsg,
+		SyncErrorCode: &code,
 	}
 }
 

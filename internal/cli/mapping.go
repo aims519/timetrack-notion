@@ -6,6 +6,7 @@ import (
 
 	"github.com/aims519/timetrack-notion/internal/output"
 	"github.com/aims519/timetrack-notion/internal/store"
+	"github.com/aims519/timetrack-notion/internal/sync"
 	"github.com/aims519/timetrack-notion/internal/taskcache"
 	"github.com/aims519/timetrack-notion/internal/timeparse"
 )
@@ -165,4 +166,47 @@ func buildShortIDMap(ctx context.Context, s *store.Store) (map[string]string, er
 	}
 
 	return taskcache.ShortIDs(allTaskIDs)
+}
+
+func mapSyncResults(results []sync.Result) []output.SyncResult {
+	mapped := []output.SyncResult{}
+	for _, r := range results {
+		mapped = append(mapped, mapSyncResult(r))
+	}
+
+	return mapped
+}
+
+func mapSyncResult(r sync.Result) output.SyncResult {
+	var code sync.ErrorCode
+	var msg string
+	if r.SyncErrorCode != nil {
+		code = *r.SyncErrorCode
+	}
+
+	if r.SyncError != nil {
+		msg = *r.SyncError
+	}
+
+	switch r.Status {
+	case sync.StatusFailed:
+		return output.NewFailedResult(r.Entry.ID, formatEntryLabel(r.Entry), output.SyncErrorCode(code), msg)
+	case sync.StatusBlocked:
+		return output.NewBlockedResult(r.Entry.ID, formatEntryLabel(r.Entry), output.SyncErrorCode(code), msg)
+	case sync.StatusSynced:
+		return output.NewSyncedResult(r.Entry.ID, formatEntryLabel(r.Entry), elapsedMinutes(r.Entry.StartUTC, r.Entry.EndUTC))
+	default:
+		return output.SyncResult{}
+	}
+}
+
+func formatEntryLabel(e store.Entry) string {
+	var label string
+	if e.Description != nil {
+		label = *e.Description
+	} else {
+		label = "(no description)"
+	}
+
+	return label
 }

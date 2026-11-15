@@ -109,13 +109,15 @@ func Run(ctx context.Context, s *store.Store, m notionEntryManager, clock clock,
 		networkErrorCount = 0
 
 		// update db entry with synced_at, sync_error, sync_state
-		_, err = s.CompleteSync(ctxNoCancel, p.ID, string(result.Status), result.SyncError, result.EntryPageID, p.UpdatedAt, result.SyncedAt)
+		updated, err := s.CompleteSync(ctxNoCancel, p.ID, string(result.Status), result.SyncError, result.EntryPageID, p.UpdatedAt, result.SyncedAt)
 		if err != nil {
 			return results, err
 		}
 
-		// record outcome
-		results = append(results, result)
+		// record outcome only if state update written
+		if updated {
+			results = append(results, result)
+		}
 	}
 
 	// covers cancellation sent during successful processing of last pending entry

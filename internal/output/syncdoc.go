@@ -67,7 +67,7 @@ type SyncDoc struct {
 	BaseWarnings
 }
 
-func NewSyncDoc(r []SyncResult, waitingCount int, stillBlockedCount int, w []Warning) SyncDoc {
+func NewSyncDoc(r []SyncResult, waitingCount int, totalBlockedCount int, w []Warning) SyncDoc {
 	// calculate summary values
 	var synced, failed, blocked int
 	for _, v := range r {
@@ -81,6 +81,8 @@ func NewSyncDoc(r []SyncResult, waitingCount int, stillBlockedCount int, w []War
 		}
 	}
 
+	// still blocked means a blocked entry that wasn't blocked during the sync run
+	stillBlockedCount := totalBlockedCount - blocked
 	summary := SyncSummaryCounts{Synced: synced, Failed: failed, Blocked: blocked, Waiting: waitingCount, StillBlocked: stillBlockedCount}
 
 	return SyncDoc{BaseSchema: BaseSchema{SchemaVersion}, Results: ensureNotNil(r), Summary: summary, Warnings: ensureNotNil(w)}
@@ -117,11 +119,27 @@ func (s SyncDoc) WriteTable(w io.Writer, loc *time.Location) error {
 			continue
 		}
 
-		_, _ = fmt.Fprintf(tabW, "%s\t%q\t%s\n", SyncResultBlocked, r.Label, r.Error.Message)
+		blockedHint := ""
+		switch r.Error.Code {
+		case SyncErrorCodeRowMissing:
+			blockedHint = "; run 'tt sync --retry-blocked'"
+		case SyncErrorCodeTaskNotFound:
+			blockedHint = fmt.Sprintf("; run 'tt attach --entry %s'", formatShortID(r.EntryID))
+		}
+
+		_, _ = fmt.Fprintf(tabW, "%s\t%q\t%s%s\n", SyncResultBlocked, r.Label, r.Error.Message, blockedHint)
+	}
+
+	if s.Summary.Waiting > 0 {
+		_, _ = fmt.Fprintf(tabW, "waiting\t%s without a task\n", formatPlural(s.Summary.Waiting, "entry", "entries"))
 	}
 
 	_, _ = fmt.Fprintf(tabW, "\nsynced %d · failed %d · blocked %d · waiting %d\n",
 		s.Summary.Synced, s.Summary.Failed, s.Summary.Blocked, s.Summary.Waiting)
+
+	if s.Summary.StillBlocked > 0 {
+		_, _ = fmt.Fprintf(tabW, "%s still blocked, see 'tt status'\n", formatPlural(s.Summary.StillBlocked, "earlier entry", "earlier entries"))
+	}
 
 	return tabW.Flush()
 }

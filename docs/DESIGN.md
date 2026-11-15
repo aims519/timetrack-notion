@@ -382,7 +382,7 @@ Used in `task list` and in the `ambiguous_selector` candidates for a task select
 
 ### `sync` document
 
-`results` has one object per entry this run touched: `entry_id`, `state` (`synced`, `failed` or `blocked`), and `error` (`{"code", "message"}`, `null` when synced). Waiting entries aren't touched, so they appear only in the `summary` count. `still_blocked` counts entries blocked by earlier runs that this run left alone. An entry's own outcome goes only in its `error`; `warnings` holds notices about the run as a whole, such as a pause for rate limiting.
+`results` has one object per entry this run touched: `entry_id`, `state` (`synced`, `failed` or `blocked`), and `error` (`{"code", "message"}`, `null` when synced). Waiting entries aren't touched, so they appear only in the `summary` count. An entry edited during the run is left out: it stays `pending` (§6.3) and its outcome is reported by the next run. `still_blocked` counts entries blocked by earlier runs that this run left alone. An entry's own outcome goes only in its `error`; `warnings` holds notices about the run as a whole, such as a pause for rate limiting.
 
 ```json
 {

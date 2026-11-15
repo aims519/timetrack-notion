@@ -228,8 +228,9 @@ func TestRun_EntryWithPageID_UpdatesDirectly(t *testing.T) {
 	checkStored(t, st, entry.ID, "synced", "page-1")
 }
 
-// An entry edited while its create is in flight stays pending, and the next run finds the page
-// by Local ID rather than creating a second one (§6.2, §6.3). The edit goes through the store
+// An entry edited while its create is in flight stays pending and is left out of the run's
+// results, and the next run finds the page by Local ID rather than creating a second one
+// (§6.2, §6.3, §8). The edit goes through the store
 // during the request, so this also fails if a transaction is held across it (§4)
 func TestRun_EditedDuringSync_StaysPending(t *testing.T) {
 	st, lockPath := openSyncStore(t, true)
@@ -243,19 +244,29 @@ func TestRun_EditedDuringSync_StaysPending(t *testing.T) {
 			}
 		},
 	}
-	if _, err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings()); err != nil {
+	results, err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings())
+	if err != nil {
 		t.Fatalf("first Run() = %v, want nil", err)
 	}
 	checkStored(t, st, entry.ID, "pending", "")
+	// The outcome wasn't saved, so the run doesn't report it (§8)
+	if len(results) != 0 {
+		t.Errorf("first Run() results = %+v, want none", results)
+	}
 
 	next := &fakeEntryManager{foundPages: map[string]notion.Page{entry.ID: {ID: "page-1"}}}
-	if _, err := Run(t.Context(), st, next, runClock(time.Minute), lockPath, testRetrySettings()); err != nil {
+	results, err = Run(t.Context(), st, next, runClock(time.Minute), lockPath, testRetrySettings())
+	if err != nil {
 		t.Fatalf("second Run() = %v, want nil", err)
 	}
 	if len(next.creates) != 0 {
 		t.Errorf("CreateEntryPage called %d times on the next run, want 0", len(next.creates))
 	}
 	checkStored(t, st, entry.ID, "synced", "page-1")
+	// The next run reports the entry's real outcome
+	if len(results) != 1 || results[0].Entry.ID != entry.ID || results[0].Status != StatusSynced {
+		t.Errorf("second Run() results = %+v, want one synced result for %s", results, entry.ID)
+	}
 }
 
 // A Notion error on one entry records its outcome and the run carries on with the next (§6.3)

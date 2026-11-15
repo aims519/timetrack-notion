@@ -198,7 +198,7 @@ func TestMapDBStatus_NothingRunning(t *testing.T) {
 			// 20 seconds across a minute boundary counts as 1 minute (DESIGN.md §5)
 			{ID: "b", StartUTC: time.Date(2026, 1, 1, 11, 1, 50, 0, time.UTC), EndUTC: &end2, SyncState: "pending"},
 		},
-		CountSummary: store.CountSummary{Pending: 1, Blocked: 2, Waiting: 3},
+		CountSummary: store.SyncCountSummary{Pending: 1, Blocked: 2, Waiting: 3},
 	}
 
 	got := mapDBStatus(s, now, nil)

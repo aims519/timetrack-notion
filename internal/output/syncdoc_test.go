@@ -41,9 +41,9 @@ func TestSyncDoc_Marshal_SummaryCountsCalculatedCorrectly(t *testing.T) {
 	allResults := slices.Concat(syncedResults, failedResults, blockedResults)
 
 	waitingCount := 8
-	stillBlockedCount := 11
+	totalBlockedCount := 12
 
-	doc := NewSyncDoc(allResults, waitingCount, stillBlockedCount, []Warning{})
+	doc := NewSyncDoc(allResults, waitingCount, totalBlockedCount, []Warning{})
 
 	resultsMap := marshalAndDecodeDoc(t, doc)
 

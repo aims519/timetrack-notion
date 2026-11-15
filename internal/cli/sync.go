@@ -45,7 +45,14 @@ func newSyncCmd(a *app) *cobra.Command {
 				return err
 			}
 
-			doc := output.NewSyncDoc(mapSyncResults(results), 0, 0, nil)
+			// block cancellation to avoid incomplete output
+			nonCancel := context.WithoutCancel(ctx)
+			summary, err := a.db.CountSummary(nonCancel)
+			if err != nil {
+				return err
+			}
+
+			doc := output.NewSyncDoc(mapSyncResults(results), summary.Waiting, summary.Blocked, nil)
 			return output.Write(cmd.OutOrStdout(), cmd.ErrOrStderr(), *a.format, doc, loc)
 		},
 	}

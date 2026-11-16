@@ -101,7 +101,7 @@ func (s SyncDoc) WriteTable(w io.Writer, loc *time.Location) error {
 		if r.ElapsedMinutes != nil {
 			minutes = *r.ElapsedMinutes
 		}
-		_, _ = fmt.Fprintf(tabW, "%s\t%q\t%s\n", SyncResultSynced, r.Label, formatMinutes(minutes))
+		_, _ = fmt.Fprintf(tabW, "%s\t%s\t%s\n", SyncResultSynced, r.Label, formatMinutes(minutes))
 	}
 
 	// failed
@@ -110,7 +110,7 @@ func (s SyncDoc) WriteTable(w io.Writer, loc *time.Location) error {
 			continue
 		}
 
-		_, _ = fmt.Fprintf(tabW, "%s\t%q\t%s\n", SyncResultFailed, r.Label, r.Error.Message)
+		_, _ = fmt.Fprintf(tabW, "%s\t%s\t%s\n", SyncResultFailed, r.Label, r.Error.Message)
 	}
 
 	// blocked
@@ -127,7 +127,7 @@ func (s SyncDoc) WriteTable(w io.Writer, loc *time.Location) error {
 			blockedHint = fmt.Sprintf("; run 'tt attach --entry %s'", formatShortID(r.EntryID))
 		}
 
-		_, _ = fmt.Fprintf(tabW, "%s\t%q\t%s%s\n", SyncResultBlocked, r.Label, r.Error.Message, blockedHint)
+		_, _ = fmt.Fprintf(tabW, "%s\t%s\t%s%s\n", SyncResultBlocked, r.Label, r.Error.Message, blockedHint)
 	}
 
 	if s.Summary.Waiting > 0 {

@@ -52,7 +52,11 @@ func newSyncCmd(a *app) *cobra.Command {
 				return err
 			}
 
-			doc := output.NewSyncDoc(mapSyncResults(results), summary.Waiting, summary.Blocked, nil)
+			mapped, err := mapSyncResults(results)
+			if err != nil {
+				return err
+			}
+			doc := output.NewSyncDoc(mapped, summary.Waiting, summary.Blocked, nil)
 			return output.Write(cmd.OutOrStdout(), cmd.ErrOrStderr(), *a.format, doc, loc)
 		},
 	}

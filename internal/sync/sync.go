@@ -59,7 +59,7 @@ func syncPendingEntry(ctx context.Context, entriesDataSourceID string, e store.E
 	return syncResultSuccess(e, entryPageID, syncedAt), nil
 }
 
-// handleSyncError maps an error encountered during a sync operation to Notion to a syncResult,
+// handleSyncError maps an error encountered during a sync operation to Notion to a Result,
 // which should then be used to update the entry in the database accordingly
 func handleSyncError(e store.Entry, err error) (Result, error) {
 	var tooManyReq *notion.TooManyRequestsError
@@ -99,7 +99,6 @@ func handleSyncError(e store.Entry, err error) (Result, error) {
 type Status string
 
 const (
-	StatusPending Status = "pending"
 	StatusBlocked Status = "blocked"
 	StatusFailed  Status = "failed"
 	StatusSynced  Status = "synced"
@@ -125,7 +124,7 @@ const (
 	ErrorCodeBadRequest   ErrorCode = "bad_request"
 )
 
-// syncResultSuccess constructs a syncResult with status of 'synced', with appropriate
+// syncResultSuccess constructs a Result with status of 'synced', with appropriate
 // properties set
 func syncResultSuccess(entry store.Entry, entryPageID *string, syncedAt time.Time) Result {
 	return Result{
@@ -137,7 +136,7 @@ func syncResultSuccess(entry store.Entry, entryPageID *string, syncedAt time.Tim
 	}
 }
 
-// syncResultFailed constructs a syncResult with a status of 'failed', with appropriate
+// syncResultFailed constructs a Result with a status of 'failed', with appropriate
 // properties set
 func syncResultFailed(entry store.Entry, code ErrorCode, errorMsg string) Result {
 	return Result{
@@ -150,7 +149,7 @@ func syncResultFailed(entry store.Entry, code ErrorCode, errorMsg string) Result
 	}
 }
 
-// syncResultFailed constructs a syncResult with a status of 'blocked', with appropriate
+// syncResultBlocked constructs a Result with a status of 'blocked', with appropriate
 // properties set
 func syncResultBlocked(entry store.Entry, code ErrorCode, errorMsg string) Result {
 	return Result{

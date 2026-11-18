@@ -64,6 +64,31 @@ func checkErrorDocument(t *testing.T, stdout, stderr []byte, wantCode clierr.Err
 	}
 }
 
+// checkBlockedCode fails the test unless the sync document has exactly one result, blocked with
+// the wanted code
+func checkBlockedCode(t *testing.T, stdout []byte, wantCode string) {
+	t.Helper()
+
+	var doc struct {
+		Results []struct {
+			State string `json:"state"`
+			Error *struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(stdout, &doc); err != nil {
+		t.Fatalf("unable to decode sync document %q: %v", stdout, err)
+	}
+	if len(doc.Results) != 1 {
+		t.Fatalf("got %d results, want 1: %s", len(doc.Results), stdout)
+	}
+	r := doc.Results[0]
+	if r.State != "blocked" || r.Error == nil || r.Error.Code != wantCode {
+		t.Errorf("result = %s, want blocked with code %q", stdout, wantCode)
+	}
+}
+
 func TestRun_Sync_Errors(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -282,6 +307,7 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 		emptyQuery    = notionResponse{http.StatusOK, `{"object": "list", "results": [], "has_more": false, "next_cursor": null}`}
 		foundQuery    = notionResponse{http.StatusOK, `{"object": "list", "results": [{"object": "page", "id": "entry-page-1"}], "has_more": false, "next_cursor": null}`}
 		notFoundError = notionResponse{http.StatusNotFound, `{"object": "error", "status": 404, "code": "object_not_found", "message": "Could not find object."}`}
+		pageExists    = notionResponse{http.StatusOK, `{"object": "page", "id": "entry-page-1", "in_trash": false}`}
 	)
 
 	tests := []struct {
@@ -292,11 +318,17 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 		wantExit    int
 		wantCode    clierr.ErrorCode
 		wantPending int
+		// An update's 404 with the data source fine retrieves the entry's page, on the same path, to
+		// tell a row gone for good from a missing task (§6.1)
+		retrieve    *notionResponse
+		wantBlocked string // the blocked entry's code in the sync document, when the run carries on
 	}{
 		{name: "create_data_source_gone", query: emptyQuery, pagePath: pagesPath, recheck: notFoundError, wantExit: 3, wantCode: clierr.NotFound, wantPending: 1},
-		{name: "create_data_source_fine", query: emptyQuery, pagePath: pagesPath, recheck: dataSourceOK, wantExit: 0, wantPending: 0},
+		// A create's 404 can only be the task, as the row doesn't exist yet
+		{name: "create_data_source_fine", query: emptyQuery, pagePath: pagesPath, recheck: dataSourceOK, wantExit: 0, wantPending: 0, wantBlocked: "task_not_found"},
 		{name: "update_data_source_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: notFoundError, wantExit: 3, wantCode: clierr.NotFound, wantPending: 1},
-		{name: "update_data_source_fine", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: dataSourceOK, wantExit: 0, wantPending: 0},
+		{name: "update_row_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: dataSourceOK, wantExit: 0, wantPending: 0, retrieve: &notFoundError, wantBlocked: "row_missing"},
+		{name: "update_task_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: dataSourceOK, wantExit: 0, wantPending: 0, retrieve: &pageExists, wantBlocked: "task_not_found"},
 	}
 
 	for _, tc := range tests {
@@ -304,10 +336,14 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 			dbPath := filepath.Join(t.TempDir(), "test.db")
 			seedAttachTask(t, dbPath)
 
+			pageResponses := []notionResponse{notFoundError}
+			if tc.retrieve != nil {
+				pageResponses = append(pageResponses, *tc.retrieve)
+			}
 			s, requested := fakeNotionSequence(t, map[string][]notionResponse{
 				entriesDataSourcePath: {dataSourceOK, tc.recheck},
 				entriesQueryPath:      {tc.query},
-				tc.pagePath:           {notFoundError},
+				tc.pagePath:           pageResponses,
 			})
 
 			steps := [][]string{
@@ -328,8 +364,14 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 			if tc.wantExit != 0 {
 				checkErrorDocument(t, stdout, stderr, tc.wantCode)
 			}
+			if tc.wantBlocked != "" {
+				checkBlockedCode(t, stdout, tc.wantBlocked)
+			}
 
 			want := []string{entriesDataSourcePath, entriesDataSourcePath, entriesQueryPath, tc.pagePath}
+			if tc.retrieve != nil {
+				want = append(want, tc.pagePath)
+			}
 			if got := requested(); !slices.Equal(got, want) {
 				t.Errorf("sync requested %v, want %v", got, want)
 			}

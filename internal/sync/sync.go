@@ -4,6 +4,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"time"
 
@@ -75,6 +76,14 @@ func handleSyncError(e store.Entry, err error) (Result, error) {
 
 	if errors.Is(err, notion.ErrDataSourceUnusable) {
 		return Result{}, err
+	}
+
+	if errors.Is(err, errEntryPageMissing) {
+		return syncResultBlocked(e, ErrorCodeRowMissing, err.Error()), nil
+	}
+
+	if errors.Is(err, errTaskNotFound) {
+		return syncResultBlocked(e, ErrorCodeTaskNotFound, err.Error()), nil
 	}
 
 	var cliErr *clierr.Error
@@ -200,6 +209,12 @@ func createPage(ctx context.Context, m notionEntryManager, entriesDataSourceID s
 	return &createdPage.ID, nil
 }
 
+// errEntryPageMissing is returned in the specific case when an entry's corresponding Notion page is not found
+var errEntryPageMissing = errors.New("entry page not found")
+
+// errTaskNotFound is returned in the specific case when an entry's task relation is not found
+var errTaskNotFound = errors.New("related task could not be found")
+
 // updatePage updates an entry's existing Notion page. A 404 could mean the data source is gone
 // or the entry's own page was deleted, so the data source is checked again: if the check
 // fails, that error is returned instead of the 404
@@ -211,6 +226,18 @@ func updatePage(ctx context.Context, m notionEntryManager, entriesDataSourceID s
 		if err := checkDataSource(ctx, m, entriesDataSourceID); err != nil {
 			return err
 		}
+
+		var entryPageErr *clierr.Error
+		_, pageErr := m.EntryPage(ctx, entryPageID, entriesDataSourceID)
+		if errors.As(pageErr, &entryPageErr) && entryPageErr.Code == clierr.NotFound {
+			// entry page not found => row_missing
+			return fmt.Errorf("%w: %w", err, errEntryPageMissing)
+		}
+		if pageErr != nil {
+			return pageErr
+		}
+		// entry page must exist => task_not_found is the only possible reason
+		return fmt.Errorf("%w: %w", err, errTaskNotFound)
 	}
 
 	return err

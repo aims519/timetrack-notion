@@ -203,23 +203,106 @@ func TestTrashPage_NotFound_RechecksDataSource(t *testing.T) {
 	}
 }
 
-func TestHandleSyncError(t *testing.T) {
+// A 404 on an update could be the data source, the entry's own page or its task. Once the data
+// source check passes, the page is retrieved: a 404 means the row is gone for good (row_missing),
+// a success means the 404 was the task (task_not_found). Any other retrieve error is returned as
+// it is, so a 5xx or an offline retrieve is retried or stops the run rather than blocking (§6.1)
+func TestUpdatePage_NotFound(t *testing.T) {
+	pageNotFound := &clierr.Error{Code: clierr.NotFound, Message: "object not found in Notion"}
+
 	tests := []struct {
-		name      string
-		err       error
-		wantState Status           // when the run carries on
-		wantCode  clierr.ErrorCode // when the run stops
+		name            string
+		updateErr       error
+		checkErr        error // the data source re-check after a 404
+		retrieveErr     error // what EntryPage fails with after the re-check
+		wantRetrieves   int
+		wantCode        clierr.ErrorCode // empty when the update succeeds
+		wantRowMissing  bool
+		wantTaskMissing bool
+		wantUnusable    bool
+	}{
+		{name: "updated", wantRetrieves: 0},
+		{name: "row_gone", updateErr: pageNotFound, retrieveErr: pageNotFound, wantRetrieves: 1, wantCode: clierr.NotFound, wantRowMissing: true},
+		{name: "task_gone", updateErr: pageNotFound, wantRetrieves: 1, wantCode: clierr.NotFound, wantTaskMissing: true},
+		{name: "data_source_gone", updateErr: pageNotFound, checkErr: pageNotFound, wantRetrieves: 0, wantCode: clierr.NotFound, wantUnusable: true},
+		{name: "retrieve_server_error", updateErr: pageNotFound, retrieveErr: serverError, wantRetrieves: 1, wantCode: clierr.Internal},
+		{name: "retrieve_offline", updateErr: pageNotFound, retrieveErr: networkFailure, wantRetrieves: 1, wantCode: clierr.Offline},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			taskPageID := testTaskID
+			end := testEnd
+			e := store.Entry{ID: "entry-1", StartUTC: testStart, EndUTC: &end, TaskPageID: &taskPageID}
+
+			// updatePage is called directly, so its re-check is the fake's first GetDataSource
+			m := &fakeEntryManager{
+				updateErr:     map[string]error{e.ID: tc.updateErr},
+				dataSourceErr: tc.checkErr,
+				entryPages:    map[string]notion.Page{"page-1": {ID: "page-1"}},
+				entryPageErr:  map[string]error{"page-1": tc.retrieveErr},
+			}
+
+			err := updatePage(t.Context(), m, testEntriesDataSourceID, "page-1", "title", "description", e)
+
+			if len(m.updates) != 1 || m.updates[0].pageID != "page-1" {
+				t.Errorf("UpdateEntryPage calls = %+v, want one for page-1", m.updates)
+			}
+			if len(m.retrieves) != tc.wantRetrieves {
+				t.Errorf("EntryPage called %d times, want %d", len(m.retrieves), tc.wantRetrieves)
+			}
+			for _, id := range m.retrieves {
+				if id != "page-1" {
+					t.Errorf("EntryPage page ID = %q, want %q", id, "page-1")
+				}
+			}
+
+			if tc.wantCode == "" {
+				if err != nil {
+					t.Fatalf("updatePage() = %v, want nil", err)
+				}
+				return
+			}
+			checkCode(t, err, tc.wantCode)
+			if got := errors.Is(err, errEntryPageMissing); got != tc.wantRowMissing {
+				t.Errorf("errors.Is(err, errEntryPageMissing) = %v, want %v", got, tc.wantRowMissing)
+			}
+			if got := errors.Is(err, errTaskNotFound); got != tc.wantTaskMissing {
+				t.Errorf("errors.Is(err, errTaskNotFound) = %v, want %v", got, tc.wantTaskMissing)
+			}
+			if got := errors.Is(err, notion.ErrDataSourceUnusable); got != tc.wantUnusable {
+				t.Errorf("errors.Is(err, ErrDataSourceUnusable) = %v, want %v", got, tc.wantUnusable)
+			}
+		})
+	}
+}
+
+func TestHandleSyncError(t *testing.T) {
+	pageNotFound := &clierr.Error{Code: clierr.NotFound, Message: "object not found in Notion"}
+
+	tests := []struct {
+		name          string
+		err           error
+		wantState     Status           // when the run carries on
+		wantErrorCode ErrorCode        // the entry's own code when the run carries on (§8)
+		wantCode      clierr.ErrorCode // when the run stops
 	}{
 		// Only reaches handleSyncError once its retries are spent, so it's recorded for next run
-		{name: "rate_limited", err: rateLimited(30), wantState: "failed"},
+		{name: "rate_limited", err: rateLimited(30), wantState: "failed", wantErrorCode: ErrorCodeRateLimited},
 		{name: "cancelled", err: fmt.Errorf("waiting to retry: %w", context.Canceled), wantCode: clierr.Cancelled},
 		{name: "access_denied", err: &clierr.Error{Code: clierr.AccessDenied, Message: "invalid Notion API key"}, wantCode: clierr.AccessDenied},
 		{name: "data_source_not_found", err: dataSourceNotFound, wantCode: clierr.NotFound},
 		{name: "data_source_query_rejected", err: dataSourceRejected, wantCode: clierr.Usage},
-		{name: "bad_request", err: &clierr.Error{Code: clierr.Usage, Message: "rejected request by Notion"}, wantState: "blocked"},
-		{name: "not_found", err: &clierr.Error{Code: clierr.NotFound, Message: "object not found in Notion"}, wantState: "blocked"},
-		{name: "server_error", err: serverError, wantState: "failed"},
-		{name: "plain_error", err: errors.New("boom"), wantState: "failed"},
+		{name: "bad_request", err: &clierr.Error{Code: clierr.Usage, Message: "rejected request by Notion"}, wantState: "blocked", wantErrorCode: ErrorCodeBadRequest},
+		// A 404 on a create can only be the task, as the row doesn't exist yet
+		{name: "not_found", err: pageNotFound, wantState: "blocked", wantErrorCode: ErrorCodeTaskNotFound},
+		// updatePage wraps its 404 with a sentinel once the retrieve has told the cases apart.
+		// The row case also wraps a NotFound, so this checks the sentinels win over the code
+		{name: "row_missing", err: fmt.Errorf("%w: %w", pageNotFound, errEntryPageMissing), wantState: "blocked", wantErrorCode: ErrorCodeRowMissing},
+		{name: "task_not_found", err: fmt.Errorf("%w: %w", pageNotFound, errTaskNotFound), wantState: "blocked", wantErrorCode: ErrorCodeTaskNotFound},
+		{name: "server_error", err: serverError, wantState: "failed", wantErrorCode: ErrorCodeServerError},
+		// The current fallback for an error nothing else recognises
+		{name: "plain_error", err: errors.New("boom"), wantState: "failed", wantErrorCode: ErrorCodeServerError},
 	}
 
 	for _, tc := range tests {
@@ -236,6 +319,9 @@ func TestHandleSyncError(t *testing.T) {
 			}
 			if got.Status != tc.wantState {
 				t.Errorf("Status = %q, want %q", got.Status, tc.wantState)
+			}
+			if got.SyncErrorCode == nil || *got.SyncErrorCode != tc.wantErrorCode {
+				t.Errorf("SyncErrorCode = %v, want %q", got.SyncErrorCode, tc.wantErrorCode)
 			}
 			if got.SyncError == nil || *got.SyncError == "" {
 				t.Errorf("SyncError = %v, want a message", got.SyncError)

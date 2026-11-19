@@ -311,6 +311,19 @@ func checkCode(t *testing.T, err error, want clierr.ErrorCode) {
 	}
 }
 
+// checkMessage fails the test unless the outermost *clierr.Error in err has the wanted message
+func checkMessage(t *testing.T, err error, want string) {
+	t.Helper()
+
+	var cliErr *clierr.Error
+	if !errors.As(err, &cliErr) {
+		t.Fatalf("error = %v, want *clierr.Error", err)
+	}
+	if cliErr.Message != want {
+		t.Errorf("error message = %q, want %q", cliErr.Message, want)
+	}
+}
+
 // serverError is the error the client returns for a 5xx
 var serverError = &clierr.Error{Code: clierr.Internal, Message: "server error returned from Notion", Cause: notion.ErrServerError}
 

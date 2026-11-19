@@ -4,7 +4,6 @@ package sync
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math/rand/v2"
 	"time"
 
@@ -78,16 +77,16 @@ func handleSyncError(e store.Entry, err error) (Result, error) {
 		return Result{}, err
 	}
 
-	if errors.Is(err, errEntryPageMissing) {
-		return syncResultBlocked(e, ErrorCodeRowMissing, err.Error()), nil
-	}
-
-	if errors.Is(err, errTaskNotFound) {
-		return syncResultBlocked(e, ErrorCodeTaskNotFound, err.Error()), nil
-	}
-
 	var cliErr *clierr.Error
 	if errors.As(err, &cliErr) {
+		if errors.Is(err, errEntryPageMissing) {
+			return syncResultBlocked(e, ErrorCodeRowMissing, cliErr.Message), nil
+		}
+
+		if errors.Is(err, errTaskNotFound) {
+			return syncResultBlocked(e, ErrorCodeTaskNotFound, cliErr.Message), nil
+		}
+
 		switch cliErr.Code {
 		case clierr.AccessDenied:
 			return Result{}, &clierr.Error{Code: clierr.AccessDenied, Message: "notion access denied, token invalid"}
@@ -98,7 +97,7 @@ func handleSyncError(e store.Entry, err error) (Result, error) {
 		case clierr.Offline:
 			return Result{}, &clierr.Error{Code: clierr.Offline, Message: "notion unresponsive"}
 		default:
-			return syncResultFailed(e, ErrorCodeServerError, cliErr.Error()), nil
+			return syncResultFailed(e, ErrorCodeServerError, cliErr.Message), nil
 		}
 	}
 
@@ -231,13 +230,23 @@ func updatePage(ctx context.Context, m notionEntryManager, entriesDataSourceID s
 		_, pageErr := m.EntryPage(ctx, entryPageID, entriesDataSourceID)
 		if errors.As(pageErr, &entryPageErr) && entryPageErr.Code == clierr.NotFound {
 			// entry page not found => row_missing
-			return fmt.Errorf("%w: %w", err, errEntryPageMissing)
+			return &clierr.Error{Code: clierr.NotFound, Message: "entry page deleted in Notion", Cause: errEntryPageMissing}
 		}
 		if pageErr != nil {
 			return pageErr
 		}
 		// entry page must exist => task_not_found is the only possible reason
-		return fmt.Errorf("%w: %w", err, errTaskNotFound)
+		return &clierr.Error{Code: clierr.NotFound, Message: "task not found in Notion", Cause: errTaskNotFound}
+	}
+
+	if errors.As(err, &cliErr) && cliErr.Code == clierr.Usage {
+		page, pageErr := m.EntryPage(ctx, entryPageID, entriesDataSourceID)
+		if pageErr != nil {
+			return pageErr
+		}
+		if page.InTrash {
+			return &clierr.Error{Code: clierr.NotFound, Message: "entry page trashed in Notion", Cause: errEntryPageMissing}
+		}
 	}
 
 	return err

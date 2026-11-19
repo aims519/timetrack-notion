@@ -381,3 +381,64 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 		})
 	}
 }
+
+// A 400 on an update could be a trashed row, so the entry's page is retrieved, on the same path,
+// without checking the data source again: trashed blocks the entry as row_missing, and otherwise
+// the 400 stands as bad_request (§6.1)
+func TestRun_Sync_UpdateRejected_RetrievesPage(t *testing.T) {
+	var (
+		dataSourceOK = entriesLinkedTo("tasks-ds")
+		foundQuery   = notionResponse{http.StatusOK, `{"object": "list", "results": [{"object": "page", "id": "entry-page-1"}], "has_more": false, "next_cursor": null}`}
+		archived     = notionResponse{http.StatusBadRequest, `{"object": "error", "status": 400, "code": "validation_error", "message": "Can't edit block that is archived. You must unarchive the block before editing."}`}
+		pageTrashed  = notionResponse{http.StatusOK, `{"object": "page", "id": "entry-page-1", "in_trash": true}`}
+		pageExists   = notionResponse{http.StatusOK, `{"object": "page", "id": "entry-page-1", "in_trash": false}`}
+		pagePath     = pagesPath + "/entry-page-1"
+	)
+
+	tests := []struct {
+		name        string
+		retrieve    notionResponse
+		wantBlocked string
+	}{
+		{name: "row_trashed", retrieve: pageTrashed, wantBlocked: "row_missing"},
+		{name: "row_not_trashed", retrieve: pageExists, wantBlocked: "bad_request"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "test.db")
+			seedAttachTask(t, dbPath)
+
+			s, requested := fakeNotionSequence(t, map[string][]notionResponse{
+				entriesDataSourcePath: {dataSourceOK},
+				entriesQueryPath:      {foundQuery},
+				pagePath:              {archived, tc.retrieve},
+			})
+
+			steps := [][]string{
+				{"start", "writing tests", "--task", attachTaskID, "--at", "2026-01-01T09:00:00Z"},
+				{"stop", "--at", "2026-01-01T10:00:00Z"},
+			}
+			for _, args := range steps {
+				code, _, stderr := runAgainstNotion(t, dbPath, s.URL, s.Client(), args...)
+				if code != 0 {
+					t.Fatalf("%s = %d, want 0 (stderr: %q)", args[0], code, stderr)
+				}
+			}
+
+			code, stdout, stderr := runAgainstNotion(t, dbPath, s.URL, s.Client(), "sync")
+			if code != 0 {
+				t.Fatalf("sync = %d, want 0 (stderr: %q)", code, stderr)
+			}
+			checkBlockedCode(t, stdout, tc.wantBlocked)
+
+			want := []string{entriesDataSourcePath, entriesQueryPath, pagePath, pagePath}
+			if got := requested(); !slices.Equal(got, want) {
+				t.Errorf("sync requested %v, want %v", got, want)
+			}
+			if got := runStatus(t).Counts.Pending; got != 0 {
+				t.Errorf("pending after sync = %d, want 0", got)
+			}
+		})
+	}
+}

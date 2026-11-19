@@ -205,28 +205,42 @@ func TestTrashPage_NotFound_RechecksDataSource(t *testing.T) {
 
 // A 404 on an update could be the data source, the entry's own page or its task. Once the data
 // source check passes, the page is retrieved: a 404 means the row is gone for good (row_missing),
-// a success means the 404 was the task (task_not_found). Any other retrieve error is returned as
-// it is, so a 5xx or an offline retrieve is retried or stops the run rather than blocking (§6.1)
-func TestUpdatePage_NotFound(t *testing.T) {
+// a success means the 404 was the task (task_not_found). A 400 could be a trashed row, so the
+// page is retrieved without a data source check: trashed is row_missing, otherwise the 400
+// stands (bad_request). Any other retrieve error is returned as it is, so a 5xx or an offline
+// retrieve is retried or stops the run rather than blocking (§6.1)
+func TestUpdatePage_Errors(t *testing.T) {
 	pageNotFound := &clierr.Error{Code: clierr.NotFound, Message: "object not found in Notion"}
+	pageRejected := &clierr.Error{Code: clierr.Usage, Message: "rejected request by Notion"}
 
 	tests := []struct {
 		name            string
 		updateErr       error
 		checkErr        error // the data source re-check after a 404
-		retrieveErr     error // what EntryPage fails with after the re-check
+		inTrash         bool  // the retrieved page is in the trash
+		retrieveErr     error // what EntryPage fails with
+		wantChecks      int
 		wantRetrieves   int
 		wantCode        clierr.ErrorCode // empty when the update succeeds
+		wantMessage     string           // the outermost clierr message, when set
 		wantRowMissing  bool
 		wantTaskMissing bool
 		wantUnusable    bool
 	}{
-		{name: "updated", wantRetrieves: 0},
-		{name: "row_gone", updateErr: pageNotFound, retrieveErr: pageNotFound, wantRetrieves: 1, wantCode: clierr.NotFound, wantRowMissing: true},
-		{name: "task_gone", updateErr: pageNotFound, wantRetrieves: 1, wantCode: clierr.NotFound, wantTaskMissing: true},
-		{name: "data_source_gone", updateErr: pageNotFound, checkErr: pageNotFound, wantRetrieves: 0, wantCode: clierr.NotFound, wantUnusable: true},
-		{name: "retrieve_server_error", updateErr: pageNotFound, retrieveErr: serverError, wantRetrieves: 1, wantCode: clierr.Internal},
-		{name: "retrieve_offline", updateErr: pageNotFound, retrieveErr: networkFailure, wantRetrieves: 1, wantCode: clierr.Offline},
+		{name: "updated", wantChecks: 0, wantRetrieves: 0},
+
+		// 404 on update
+		{name: "row_gone", updateErr: pageNotFound, retrieveErr: pageNotFound, wantChecks: 1, wantRetrieves: 1, wantCode: clierr.NotFound, wantMessage: "entry page deleted in Notion", wantRowMissing: true},
+		{name: "task_gone", updateErr: pageNotFound, wantChecks: 1, wantRetrieves: 1, wantCode: clierr.NotFound, wantMessage: "task not found in Notion", wantTaskMissing: true},
+		{name: "data_source_gone", updateErr: pageNotFound, checkErr: pageNotFound, wantChecks: 1, wantRetrieves: 0, wantCode: clierr.NotFound, wantUnusable: true},
+		{name: "retrieve_server_error", updateErr: pageNotFound, retrieveErr: serverError, wantChecks: 1, wantRetrieves: 1, wantCode: clierr.Internal},
+		{name: "retrieve_offline", updateErr: pageNotFound, retrieveErr: networkFailure, wantChecks: 1, wantRetrieves: 1, wantCode: clierr.Offline},
+
+		// 400 on update: no data source check
+		{name: "rejected_trashed", updateErr: pageRejected, inTrash: true, wantChecks: 0, wantRetrieves: 1, wantCode: clierr.NotFound, wantMessage: "entry page trashed in Notion", wantRowMissing: true},
+		{name: "rejected_not_trashed", updateErr: pageRejected, wantChecks: 0, wantRetrieves: 1, wantCode: clierr.Usage, wantMessage: "rejected request by Notion"},
+		{name: "rejected_retrieve_server_error", updateErr: pageRejected, retrieveErr: serverError, wantChecks: 0, wantRetrieves: 1, wantCode: clierr.Internal},
+		{name: "rejected_retrieve_offline", updateErr: pageRejected, retrieveErr: networkFailure, wantChecks: 0, wantRetrieves: 1, wantCode: clierr.Offline},
 	}
 
 	for _, tc := range tests {
@@ -239,7 +253,7 @@ func TestUpdatePage_NotFound(t *testing.T) {
 			m := &fakeEntryManager{
 				updateErr:     map[string]error{e.ID: tc.updateErr},
 				dataSourceErr: tc.checkErr,
-				entryPages:    map[string]notion.Page{"page-1": {ID: "page-1"}},
+				entryPages:    map[string]notion.Page{"page-1": {ID: "page-1", InTrash: tc.inTrash}},
 				entryPageErr:  map[string]error{"page-1": tc.retrieveErr},
 			}
 
@@ -247,6 +261,9 @@ func TestUpdatePage_NotFound(t *testing.T) {
 
 			if len(m.updates) != 1 || m.updates[0].pageID != "page-1" {
 				t.Errorf("UpdateEntryPage calls = %+v, want one for page-1", m.updates)
+			}
+			if len(m.dataSources) != tc.wantChecks {
+				t.Errorf("GetDataSource called %d times, want %d", len(m.dataSources), tc.wantChecks)
 			}
 			if len(m.retrieves) != tc.wantRetrieves {
 				t.Errorf("EntryPage called %d times, want %d", len(m.retrieves), tc.wantRetrieves)
@@ -264,6 +281,9 @@ func TestUpdatePage_NotFound(t *testing.T) {
 				return
 			}
 			checkCode(t, err, tc.wantCode)
+			if tc.wantMessage != "" {
+				checkMessage(t, err, tc.wantMessage)
+			}
 			if got := errors.Is(err, errEntryPageMissing); got != tc.wantRowMissing {
 				t.Errorf("errors.Is(err, errEntryPageMissing) = %v, want %v", got, tc.wantRowMissing)
 			}
@@ -285,6 +305,7 @@ func TestHandleSyncError(t *testing.T) {
 		err           error
 		wantState     Status           // when the run carries on
 		wantErrorCode ErrorCode        // the entry's own code when the run carries on (§8)
+		wantMessage   string           // the entry's message, when set
 		wantCode      clierr.ErrorCode // when the run stops
 	}{
 		// Only reaches handleSyncError once its retries are spent, so it's recorded for next run
@@ -293,13 +314,15 @@ func TestHandleSyncError(t *testing.T) {
 		{name: "access_denied", err: &clierr.Error{Code: clierr.AccessDenied, Message: "invalid Notion API key"}, wantCode: clierr.AccessDenied},
 		{name: "data_source_not_found", err: dataSourceNotFound, wantCode: clierr.NotFound},
 		{name: "data_source_query_rejected", err: dataSourceRejected, wantCode: clierr.Usage},
-		{name: "bad_request", err: &clierr.Error{Code: clierr.Usage, Message: "rejected request by Notion"}, wantState: "blocked", wantErrorCode: ErrorCodeBadRequest},
+		{name: "bad_request", err: &clierr.Error{Code: clierr.Usage, Message: "rejected request by Notion"}, wantState: "blocked", wantErrorCode: ErrorCodeBadRequest, wantMessage: "rejected request by Notion"},
 		// A 404 on a create can only be the task, as the row doesn't exist yet
-		{name: "not_found", err: pageNotFound, wantState: "blocked", wantErrorCode: ErrorCodeTaskNotFound},
-		// updatePage wraps its 404 with a sentinel once the retrieve has told the cases apart.
-		// The row case also wraps a NotFound, so this checks the sentinels win over the code
-		{name: "row_missing", err: fmt.Errorf("%w: %w", pageNotFound, errEntryPageMissing), wantState: "blocked", wantErrorCode: ErrorCodeRowMissing},
-		{name: "task_not_found", err: fmt.Errorf("%w: %w", pageNotFound, errTaskNotFound), wantState: "blocked", wantErrorCode: ErrorCodeTaskNotFound},
+		{name: "not_found", err: pageNotFound, wantState: "blocked", wantErrorCode: ErrorCodeTaskNotFound, wantMessage: "object not found in Notion"},
+		// updatePage returns its own error with a sentinel as the cause once the retrieve has told
+		// the cases apart. Every one has the NotFound code, so this checks the sentinels win over
+		// the code, and that the message is updatePage's alone, without the sentinel's text
+		{name: "row_deleted", err: &clierr.Error{Code: clierr.NotFound, Message: "entry page deleted in Notion", Cause: errEntryPageMissing}, wantState: "blocked", wantErrorCode: ErrorCodeRowMissing, wantMessage: "entry page deleted in Notion"},
+		{name: "row_trashed", err: &clierr.Error{Code: clierr.NotFound, Message: "entry page trashed in Notion", Cause: errEntryPageMissing}, wantState: "blocked", wantErrorCode: ErrorCodeRowMissing, wantMessage: "entry page trashed in Notion"},
+		{name: "task_not_found", err: &clierr.Error{Code: clierr.NotFound, Message: "task not found in Notion", Cause: errTaskNotFound}, wantState: "blocked", wantErrorCode: ErrorCodeTaskNotFound, wantMessage: "task not found in Notion"},
 		{name: "server_error", err: serverError, wantState: "failed", wantErrorCode: ErrorCodeServerError},
 		// The current fallback for an error nothing else recognises
 		{name: "plain_error", err: errors.New("boom"), wantState: "failed", wantErrorCode: ErrorCodeServerError},
@@ -325,6 +348,8 @@ func TestHandleSyncError(t *testing.T) {
 			}
 			if got.SyncError == nil || *got.SyncError == "" {
 				t.Errorf("SyncError = %v, want a message", got.SyncError)
+			} else if tc.wantMessage != "" && *got.SyncError != tc.wantMessage {
+				t.Errorf("SyncError = %q, want %q", *got.SyncError, tc.wantMessage)
 			}
 			if got.SyncedAt != nil {
 				t.Errorf("SyncedAt = %v, want nil", *got.SyncedAt)

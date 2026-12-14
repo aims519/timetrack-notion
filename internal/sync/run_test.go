@@ -756,18 +756,21 @@ func TestRun_CancelledDuringEntry(t *testing.T) {
 		wantCreates []int         // creates per entry
 		wantWaits   int
 		wantStates  []string // a synced entry holds page-1
+		wantResults []int    // entries returned with the cancel, each synced, in order
 	}{
 		{
 			name:        "create_succeeds",
 			cancelOn:    0,
 			wantCreates: []int{1, 0, 0},
 			wantStates:  []string{"synced", "pending", "pending"},
+			wantResults: []int{0},
 		},
 		{
 			name:        "create_succeeds_after_a_synced_entry",
 			cancelOn:    1,
 			wantCreates: []int{1, 1, 0},
 			wantStates:  []string{"synced", "synced", "pending"},
+			wantResults: []int{0, 1},
 		},
 		{
 			// Every entry is synced, but the run still reports the cancel rather than success
@@ -775,6 +778,7 @@ func TestRun_CancelledDuringEntry(t *testing.T) {
 			cancelOn:    2,
 			wantCreates: []int{1, 1, 1},
 			wantStates:  []string{"synced", "synced", "synced"},
+			wantResults: []int{0, 1, 2},
 		},
 		{
 			name:        "create_rate_limited",
@@ -783,6 +787,7 @@ func TestRun_CancelledDuringEntry(t *testing.T) {
 			wantCreates: []int{1, 0, 0},
 			wantWaits:   1,
 			wantStates:  []string{"pending", "pending", "pending"},
+			wantResults: []int{},
 		},
 		{
 			name:        "create_server_error",
@@ -791,6 +796,7 @@ func TestRun_CancelledDuringEntry(t *testing.T) {
 			wantCreates: []int{1, 0, 0},
 			wantWaits:   1,
 			wantStates:  []string{"pending", "pending", "pending"},
+			wantResults: []int{},
 		},
 	}
 
@@ -817,11 +823,23 @@ func TestRun_CancelledDuringEntry(t *testing.T) {
 			}
 			c := runClock(0)
 
-			_, err := Run(ctx, st, m, c, lockPath, testRetrySettings())
+			results, err := Run(ctx, st, m, c, lockPath, testRetrySettings())
 
 			checkCode(t, err, clierr.Cancelled)
 			if !errors.Is(err, context.Canceled) {
 				t.Errorf("Run() = %v, want it to wrap context.Canceled", err)
+			}
+
+			// entries synced before the cancel are still reported
+			if len(results) != len(tc.wantResults) {
+				t.Errorf("Run() returned %d results, want %d: %+v", len(results), len(tc.wantResults), results)
+			} else {
+				for i, idx := range tc.wantResults {
+					if results[i].Entry.ID != entries[idx] || results[i].Status != StatusSynced {
+						t.Errorf("result %d = {Entry.ID: %s, Status: %s}, want {Entry.ID: %s, Status: %s}",
+							i, results[i].Entry.ID, results[i].Status, entries[idx], StatusSynced)
+					}
+				}
 			}
 
 			var creates []string

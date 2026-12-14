@@ -208,7 +208,9 @@ func TestTrashPage_NotFound_RechecksDataSource(t *testing.T) {
 // a success means the 404 was the task (task_not_found). A 400 could be a trashed row, so the
 // page is retrieved without a data source check: trashed is row_missing, otherwise the 400
 // stands (bad_request). Any other retrieve error is returned as it is, so a 5xx or an offline
-// retrieve is retried or stops the run rather than blocking (§6.1)
+// retrieve is retried or stops the run rather than blocking (§6.1). A task in Notion's trash
+// isn't an error: Notion accepts the update and keeps the relation, so only a task deleted for
+// good is task_not_found (§6.3, question 29)
 func TestUpdatePage_Errors(t *testing.T) {
 	pageNotFound := &clierr.Error{Code: clierr.NotFound, Message: "object not found in Notion"}
 	pageRejected := &clierr.Error{Code: clierr.Usage, Message: "rejected request by Notion"}
@@ -227,6 +229,7 @@ func TestUpdatePage_Errors(t *testing.T) {
 		wantTaskMissing bool
 		wantUnusable    bool
 	}{
+		// Also what a trashed task returns: a 200, with no retrieve to look for the task (question 29)
 		{name: "updated", wantChecks: 0, wantRetrieves: 0},
 
 		// 404 on update

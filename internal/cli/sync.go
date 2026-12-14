@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"math/rand/v2"
 	"os"
 	"os/signal"
@@ -41,12 +42,34 @@ func newSyncCmd(a *app) *cobra.Command {
 
 			retrySettings := sync.DefaultRetrySettings(rand.NewPCG(rand.Uint64(), rand.Uint64()))
 			results, err := sync.Run(ctx, a.db, notionClient, &syncClock{}, lockFilePath, retrySettings)
+
+			nonCancel := context.WithoutCancel(ctx)
+
+			// offline error should include pending and synced entry counts in error details
+			var cliErr *clierr.Error
+			if errors.As(err, &cliErr) && cliErr.Code == clierr.Offline {
+
+				// error reading summary shouldn't hide the offline error, but counts are omitted
+				summary, summaryErr := a.db.CountSummary(nonCancel)
+				if summaryErr != nil {
+					return &clierr.Error{Code: cliErr.Code, Message: cliErr.Message, Cause: errors.Join(err, summaryErr)}
+				}
+
+				var syncedCount int
+				for _, r := range results {
+					if r.Status == sync.StatusSynced {
+						syncedCount++
+					}
+				}
+
+				return &clierr.Error{Code: cliErr.Code, Message: cliErr.Message, Details: map[string]any{"pending": summary.Pending, "synced": syncedCount}, Cause: err}
+			}
+
 			if err != nil {
 				return err
 			}
 
 			// block cancellation to avoid incomplete output
-			nonCancel := context.WithoutCancel(ctx)
 			summary, err := a.db.CountSummary(nonCancel)
 			if err != nil {
 				return err
@@ -57,7 +80,18 @@ func newSyncCmd(a *app) *cobra.Command {
 				return err
 			}
 			doc := output.NewSyncDoc(mapped, summary.Waiting, summary.Blocked, nil)
-			return output.Write(cmd.OutOrStdout(), cmd.ErrOrStderr(), *a.format, doc, loc)
+			err = output.Write(cmd.OutOrStdout(), cmd.ErrOrStderr(), *a.format, doc, loc)
+
+			if err != nil {
+				return err
+			}
+
+			// return partial sync error here if applicable
+			if doc.Summary.Failed > 0 || doc.Summary.Blocked > 0 {
+				return &clierr.Error{Code: clierr.SyncPartial, Message: "some entries failed or were blocked in this run"}
+			}
+
+			return nil
 		},
 	}
 

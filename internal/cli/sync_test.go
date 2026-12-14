@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -300,8 +301,53 @@ func TestRun_Sync_AbortsRun(t *testing.T) {
 	}
 }
 
+// When Notion can't be reached on the run's first request, the run stops as offline, and the error
+// says how far it got: nothing synced and the entry still pending. A waiting entry isn't pending (§6.3, §8)
+func TestRun_Sync_NotionUnreachable_ReturnsCounts(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	seedAttachTask(t, dbPath)
+
+	// NewTestServer's in-memory network accepts every connection, even once the server is closed,
+	// so this needs NewServer's real loopback listener to get a refusal
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request to a closed server: %s %s", r.Method, r.URL.Path)
+	}))
+	url, client := s.URL, s.Client()
+	s.Close()
+
+	steps := [][]string{
+		{"start", "writing tests", "--task", attachTaskID, "--at", "2026-01-01T09:00:00Z"},
+		{"stop", "--at", "2026-01-01T10:00:00Z"},
+		{"start", "waiting for a task", "--at", "2026-01-01T11:00:00Z"},
+	}
+	for _, args := range steps {
+		code, _, stderr := runAgainstNotion(t, dbPath, url, client, args...)
+		if code != 0 {
+			t.Fatalf("%s = %d, want 0 (stderr: %q)", args[0], code, stderr)
+		}
+	}
+
+	code, stdout, stderr := runAgainstNotion(t, dbPath, url, client, "sync")
+	if code != 6 {
+		t.Fatalf("sync = %d, want 6 (stderr: %q)", code, stderr)
+	}
+	checkErrorDocument(t, stdout, stderr, clierr.Offline)
+
+	var doc struct {
+		Error struct {
+			Details map[string]int `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(stderr, &doc); err != nil {
+		t.Fatalf("unable to decode error document %q: %v", stderr, err)
+	}
+	if want := map[string]int{"synced": 0, "pending": 1}; !maps.Equal(doc.Error.Details, want) {
+		t.Errorf("error details = %v, want %v", doc.Error.Details, want)
+	}
+}
+
 // A 404 on a create or update checks the data source again: gone stops the run, and found blocks
-// only that entry (§6.3)
+// only that entry, which exits 1 with the sync document and no error document (§6.3, §8)
 func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 	var (
 		dataSourceOK  = entriesLinkedTo("tasks-ds")
@@ -317,7 +363,7 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 		pagePath    string
 		recheck     notionResponse
 		wantExit    int
-		wantCode    clierr.ErrorCode
+		wantCode    clierr.ErrorCode // the error document's code; none for exit 1 (sync_partial)
 		wantPending int
 		// An update's 404 with the data source fine retrieves the entry's page, on the same path, to
 		// tell a row gone for good from a missing task (§6.1)
@@ -326,10 +372,10 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 	}{
 		{name: "create_data_source_gone", query: emptyQuery, pagePath: pagesPath, recheck: notFoundError, wantExit: 3, wantCode: clierr.NotFound, wantPending: 1},
 		// A create's 404 can only be the task, as the row doesn't exist yet
-		{name: "create_data_source_fine", query: emptyQuery, pagePath: pagesPath, recheck: dataSourceOK, wantExit: 0, wantPending: 0, wantBlocked: "task_not_found"},
+		{name: "create_data_source_fine", query: emptyQuery, pagePath: pagesPath, recheck: dataSourceOK, wantExit: 1, wantPending: 0, wantBlocked: "task_not_found"},
 		{name: "update_data_source_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: notFoundError, wantExit: 3, wantCode: clierr.NotFound, wantPending: 1},
-		{name: "update_row_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: dataSourceOK, wantExit: 0, wantPending: 0, retrieve: &notFoundError, wantBlocked: "row_missing"},
-		{name: "update_task_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: dataSourceOK, wantExit: 0, wantPending: 0, retrieve: &pageExists, wantBlocked: "task_not_found"},
+		{name: "update_row_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: dataSourceOK, wantExit: 1, wantPending: 0, retrieve: &notFoundError, wantBlocked: "row_missing"},
+		{name: "update_task_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: dataSourceOK, wantExit: 1, wantPending: 0, retrieve: &pageExists, wantBlocked: "task_not_found"},
 	}
 
 	for _, tc := range tests {
@@ -362,8 +408,10 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 			if code != tc.wantExit {
 				t.Fatalf("sync = %d, want %d (stderr: %q)", code, tc.wantExit, stderr)
 			}
-			if tc.wantExit != 0 {
+			if tc.wantCode != "" {
 				checkErrorDocument(t, stdout, stderr, tc.wantCode)
+			} else if len(stderr) != 0 {
+				t.Errorf("sync stderr = %q, want empty", stderr)
 			}
 			if tc.wantBlocked != "" {
 				checkBlockedCode(t, stdout, tc.wantBlocked)
@@ -385,7 +433,8 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 
 // A 400 on an update could be a trashed row, so the entry's page is retrieved, on the same path,
 // without checking the data source again: trashed blocks the entry as row_missing, and otherwise
-// the 400 stands as bad_request (§6.1)
+// the 400 stands as bad_request (§6.1). The run that blocks it exits 1 with no error document,
+// and a later run, where it's only still blocked, exits 0 (§8)
 func TestRun_Sync_UpdateRejected_RetrievesPage(t *testing.T) {
 	var (
 		dataSourceOK = entriesLinkedTo("tasks-ds")
@@ -429,8 +478,11 @@ func TestRun_Sync_UpdateRejected_RetrievesPage(t *testing.T) {
 			}
 
 			code, stdout, stderr := runAgainstNotion(t, dbPath, s.URL, s.Client(), "sync")
-			if code != 0 {
-				t.Fatalf("sync = %d, want 0 (stderr: %q)", code, stderr)
+			if code != 1 {
+				t.Fatalf("sync = %d, want 1 (stderr: %q)", code, stderr)
+			}
+			if len(stderr) != 0 {
+				t.Errorf("sync stderr = %q, want empty", stderr)
 			}
 			checkBlockedCode(t, stdout, tc.wantBlocked)
 			checkSyncSummary(t, stdout, 1, 0)

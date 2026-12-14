@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -100,6 +101,14 @@ func run(ctx context.Context, a *app, args []string, stdout, stderr io.Writer) i
 		closeErr = a.db.Close()
 	}
 
+	// partial sync should return exit code without printing error. Sync output already written by this point
+	var cliErr *clierr.Error
+	partialSync := false
+	if errors.As(err, &cliErr) && cliErr.Code == clierr.SyncPartial {
+		partialSync = true
+		err = nil
+	}
+
 	if err != nil {
 		printError(stderr, *a.format, err)
 		return exitCode(err)
@@ -108,6 +117,10 @@ func run(ctx context.Context, a *app, args []string, stdout, stderr io.Writer) i
 	if closeErr != nil {
 		printError(stderr, *a.format, closeErr)
 		return exitCode(closeErr)
+	}
+
+	if partialSync {
+		return 1
 	}
 
 	return 0 // success

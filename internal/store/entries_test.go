@@ -22,6 +22,7 @@ type syncStoredEntry struct {
 	createAttemptedAt sql.NullString
 	syncState         string
 	syncError         sql.NullString
+	syncErrorCode     sql.NullString
 	syncedAt          sql.NullString
 }
 
@@ -30,9 +31,9 @@ func readSyncStoredEntry(t *testing.T, st *Store, id string) syncStoredEntry {
 
 	var e syncStoredEntry
 	err := st.connectionPool.QueryRowContext(t.Context(), `
-		SELECT entry_page_id, create_attempted_at, sync_state, sync_error, synced_at
+		SELECT entry_page_id, create_attempted_at, sync_state, sync_error, sync_error_code, synced_at
 		FROM entries WHERE id = ?`, id).
-		Scan(&e.entryPageID, &e.createAttemptedAt, &e.syncState, &e.syncError, &e.syncedAt)
+		Scan(&e.entryPageID, &e.createAttemptedAt, &e.syncState, &e.syncError, &e.syncErrorCode, &e.syncedAt)
 	if err != nil {
 		t.Fatalf("read entry %q failed: %v", id, err)
 	}
@@ -242,14 +243,18 @@ func TestCompleteSync(t *testing.T) {
 		name            string
 		storedPageID    *string // entry_page_id before the sync
 		storedUpdatedAt string  // updated_at when the result is written, if not readUpdatedAt
+		storedSyncError *string // sync_error and sync_error_code before the sync, as an earlier run left them
+		storedSyncCode  *string
 		state           string
 		syncError       *string
+		syncErrorCode   *string
 		pageID          *string
 		syncedAt        *time.Time
 		wantApplied     bool
 		wantState       string
 		wantPageID      *string
 		wantSyncError   *string
+		wantSyncCode    *string
 		wantSyncedAt    *time.Time
 	}{
 		{
@@ -267,17 +272,61 @@ func TestCompleteSync(t *testing.T) {
 			name:          "failed_records_error",
 			state:         "failed",
 			syncError:     ptr("server error"),
+			syncErrorCode: ptr("server_error"),
 			wantApplied:   true,
 			wantState:     "failed",
 			wantSyncError: ptr("server error"),
+			wantSyncCode:  ptr("server_error"),
 		},
 		{
 			name:          "blocked_records_error",
 			state:         "blocked",
 			syncError:     ptr("rejected request by Notion"),
+			syncErrorCode: ptr("bad_request"),
 			wantApplied:   true,
 			wantState:     "blocked",
 			wantSyncError: ptr("rejected request by Notion"),
+			wantSyncCode:  ptr("bad_request"),
+		},
+		{
+			// The code --retry-blocked looks for to restore the row rather than retry (§6.3)
+			name:          "blocked_records_row_missing",
+			storedPageID:  ptr("page-1"),
+			state:         "blocked",
+			syncError:     ptr("entry page trashed in Notion"),
+			syncErrorCode: ptr("row_missing"),
+			wantApplied:   true,
+			wantState:     "blocked",
+			wantPageID:    ptr("page-1"),
+			wantSyncError: ptr("entry page trashed in Notion"),
+			wantSyncCode:  ptr("row_missing"),
+		},
+		{
+			// A sync after an entry was blocked, as once it's re-attached, clears the old error and
+			// its code, so a synced entry never carries a stale one
+			name:            "synced_clears_stored_error",
+			storedSyncError: ptr("task not found in Notion"),
+			storedSyncCode:  ptr("task_not_found"),
+			state:           "synced",
+			pageID:          ptr("page-1"),
+			syncedAt:        &syncedAt,
+			wantApplied:     true,
+			wantState:       "synced",
+			wantPageID:      ptr("page-1"),
+			wantSyncedAt:    &syncedAt,
+		},
+		{
+			// A later error replaces both the message and the code
+			name:            "blocked_replaces_stored_error",
+			storedSyncError: ptr("server error"),
+			storedSyncCode:  ptr("server_error"),
+			state:           "blocked",
+			syncError:       ptr("task not found in Notion"),
+			syncErrorCode:   ptr("task_not_found"),
+			wantApplied:     true,
+			wantState:       "blocked",
+			wantSyncError:   ptr("task not found in Notion"),
+			wantSyncCode:    ptr("task_not_found"),
 		},
 		{
 			// A failed update must not lose the page an earlier sync created (§4, §6.3)
@@ -285,10 +334,12 @@ func TestCompleteSync(t *testing.T) {
 			storedPageID:  ptr("page-1"),
 			state:         "failed",
 			syncError:     ptr("server error"),
+			syncErrorCode: ptr("server_error"),
 			wantApplied:   true,
 			wantState:     "failed",
 			wantPageID:    ptr("page-1"),
 			wantSyncError: ptr("server error"),
+			wantSyncCode:  ptr("server_error"),
 		},
 		{
 			// A row gone for good is created again, and the new page replaces the old one (§6.3)
@@ -336,8 +387,8 @@ func TestCompleteSync(t *testing.T) {
 			if storedUpdatedAt == "" {
 				storedUpdatedAt = readUpdatedAt
 			}
-			_, err := st.connectionPool.ExecContext(t.Context(), `UPDATE entries SET updated_at = ?, entry_page_id = ? WHERE id = ?`,
-				storedUpdatedAt, tc.storedPageID, entryA1)
+			_, err := st.connectionPool.ExecContext(t.Context(), `UPDATE entries SET updated_at = ?, entry_page_id = ?, sync_error = ?, sync_error_code = ? WHERE id = ?`,
+				storedUpdatedAt, tc.storedPageID, tc.storedSyncError, tc.storedSyncCode, entryA1)
 			if err != nil {
 				t.Fatalf("seed entry failed: %v", err)
 			}
@@ -347,7 +398,7 @@ func TestCompleteSync(t *testing.T) {
 				t.Fatalf("FromDBString(%q): %v", readUpdatedAt, err)
 			}
 
-			applied, err := st.CompleteSync(t.Context(), entryA1, tc.state, tc.syncError, tc.pageID, lastUpdatedAt, tc.syncedAt)
+			applied, err := st.CompleteSync(t.Context(), entryA1, tc.state, tc.syncError, tc.syncErrorCode, tc.pageID, lastUpdatedAt, tc.syncedAt)
 			if err != nil {
 				t.Fatalf("CompleteSync() error = %v, want nil", err)
 			}
@@ -361,6 +412,7 @@ func TestCompleteSync(t *testing.T) {
 			}
 			checkNullString(t, "entry_page_id", got.entryPageID, tc.wantPageID)
 			checkNullString(t, "sync_error", got.syncError, tc.wantSyncError)
+			checkNullString(t, "sync_error_code", got.syncErrorCode, tc.wantSyncCode)
 
 			var wantSyncedAt *string
 			if tc.wantSyncedAt != nil {
@@ -374,7 +426,7 @@ func TestCompleteSync(t *testing.T) {
 func TestCompleteSync_UnknownEntry(t *testing.T) {
 	st := openSyncTestStore(t)
 
-	applied, err := st.CompleteSync(t.Context(), entryA1, "synced", nil, ptr("page-1"), syncAttemptedAt, &syncAttemptedAt)
+	applied, err := st.CompleteSync(t.Context(), entryA1, "synced", nil, nil, ptr("page-1"), syncAttemptedAt, &syncAttemptedAt)
 	if err != nil {
 		t.Fatalf("CompleteSync() error = %v, want nil", err)
 	}

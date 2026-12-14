@@ -156,6 +156,7 @@ While local-only, `start`, `stop`, `add`, `edit`, `delete`, `list` and `status` 
 | `create_attempted_at`* | Committed just before the first create request. Set with no `entry_page_id` means a row may exist unrecorded: sync looks it up by `Local ID` (§6.2), and `delete` tombstones. |
 | `sync_state` | `pending`, `synced`, `failed` or `blocked` (§2). Every change sets `pending`. |
 | `sync_error`* | The last sync error. |
+| `sync_error_code`* | The last sync error's code (`task_not_found`, `row_missing`, …), so `--retry-blocked` can tell how to retry (§6.3). Not constrained to a list: the sync engine's codes are the only values, and new ones would otherwise need a table rebuild. Null for errors saved before the column was added. |
 | `updated_at` | Bumped by every change. Sync marks an entry `synced` only if this hasn't changed since it read the entry (§6.3). |
 | `synced_at`* | When the last push succeeded. |
 | `deleted_at`* | Tombstone. |

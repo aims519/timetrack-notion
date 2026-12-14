@@ -282,7 +282,9 @@ func storedEntry(t *testing.T, st *store.Store, id string) store.Entry {
 
 // checkStored fails the test unless the entry has the wanted sync state and page ID, an empty
 // page ID meaning none
-func checkStored(t *testing.T, st *store.Store, id, wantState, wantPageID string) {
+// checkStored fails the test unless the stored entry has the wanted sync_state, entry_page_id and
+// sync_error_code, an empty want meaning none
+func checkStored(t *testing.T, st *store.Store, id, wantState, wantPageID, wantCode string) {
 	t.Helper()
 
 	got := storedEntry(t, st, id)
@@ -296,6 +298,14 @@ func checkStored(t *testing.T, st *store.Store, id, wantState, wantPageID string
 	}
 	if gotPageID != wantPageID {
 		t.Errorf("entry %s entry_page_id = %q, want %q", id, gotPageID, wantPageID)
+	}
+
+	var gotCode string
+	if got.SyncErrorCode != nil {
+		gotCode = *got.SyncErrorCode
+	}
+	if gotCode != wantCode {
+		t.Errorf("entry %s sync_error_code = %q, want %q", id, gotCode, wantCode)
 	}
 }
 

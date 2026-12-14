@@ -33,21 +33,23 @@ type attachEntry struct {
 	description any
 	taskID      any
 	syncState   string
+	syncError   any // sync_error and sync_error_code, as an earlier sync left them
+	syncCode    any
 	deletedAt   any
 }
 
 func insertAttachEntries(t *testing.T, st *Store, entries []attachEntry) {
 	t.Helper()
 
-	const insert = `INSERT INTO entries (id, context_id, start_utc, end_utc, description, task_page_id, sync_state, updated_at, deleted_at)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	const insert = `INSERT INTO entries (id, context_id, start_utc, end_utc, description, task_page_id, sync_state, sync_error, sync_error_code, updated_at, deleted_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	for _, e := range entries {
 		syncState := e.syncState
 		if syncState == "" {
 			syncState = "pending"
 		}
 		_, err := st.connectionPool.ExecContext(t.Context(), insert,
-			e.id, testContextID, e.start, e.end, e.description, e.taskID, syncState, e.start, e.deletedAt)
+			e.id, testContextID, e.start, e.end, e.description, e.taskID, syncState, e.syncError, e.syncCode, e.start, e.deletedAt)
 		if err != nil {
 			t.Fatalf("entry %q: insert failed: %v", e.id, err)
 		}
@@ -58,13 +60,15 @@ func insertAttachEntries(t *testing.T, st *Store, entries []attachEntry) {
 type storedEntry struct {
 	taskPageID sql.NullString
 	syncState  string
+	syncError  sql.NullString
+	syncCode   sql.NullString
 	updatedAt  string
 }
 
 func readStoredEntries(t *testing.T, st *Store) map[string]storedEntry {
 	t.Helper()
 
-	rows, err := st.connectionPool.QueryContext(t.Context(), "SELECT id, task_page_id, sync_state, updated_at FROM entries")
+	rows, err := st.connectionPool.QueryContext(t.Context(), "SELECT id, task_page_id, sync_state, sync_error, sync_error_code, updated_at FROM entries")
 	if err != nil {
 		t.Fatalf("query entries failed: %v", err)
 	}
@@ -74,7 +78,7 @@ func readStoredEntries(t *testing.T, st *Store) map[string]storedEntry {
 	for rows.Next() {
 		var id string
 		var e storedEntry
-		if err := rows.Scan(&id, &e.taskPageID, &e.syncState, &e.updatedAt); err != nil {
+		if err := rows.Scan(&id, &e.taskPageID, &e.syncState, &e.syncError, &e.syncCode, &e.updatedAt); err != nil {
 			t.Fatalf("scan entry failed: %v", err)
 		}
 		got[id] = e
@@ -388,14 +392,18 @@ func TestAttachTaskToEntry_UpdatesEntry(t *testing.T) {
 	tests := []struct {
 		name      string
 		syncState string
+		syncError any // sync_error and sync_error_code before attaching
+		syncCode  any
 		taskID    any
 	}{
 		// Every change makes the entry pending, so a synced row is updated next sync and a
-		// blocked one is retried (§2, §6)
+		// blocked one is retried (§2, §6). The last error and its code are cleared, so a pending
+		// entry never carries a stale one
 		{name: "pending", syncState: "pending"},
 		{name: "synced", syncState: "synced"},
-		{name: "failed", syncState: "failed"},
-		{name: "blocked", syncState: "blocked"},
+		{name: "failed", syncState: "failed", syncError: "server error", syncCode: "server_error"},
+		{name: "blocked", syncState: "blocked", syncError: "task not found in Notion", syncCode: "task_not_found"},
+		{name: "blocked_row_missing", syncState: "blocked", syncError: "entry page trashed in Notion", syncCode: "row_missing"},
 		// Attaching again replaces the task
 		{name: "replaces_task", syncState: "synced", taskID: "task_old"},
 	}
@@ -414,6 +422,8 @@ func TestAttachTaskToEntry_UpdatesEntry(t *testing.T) {
 				description: "writing tests",
 				taskID:      tc.taskID,
 				syncState:   tc.syncState,
+				syncError:   tc.syncError,
+				syncCode:    tc.syncCode,
 			}})
 
 			got, err := st.AttachTaskToEntry(t.Context(), "", "task_new", attachNow)
@@ -431,6 +441,9 @@ func TestAttachTaskToEntry_UpdatesEntry(t *testing.T) {
 			if got.SyncState != "pending" {
 				t.Errorf("SyncState want %q, got %q", "pending", got.SyncState)
 			}
+			if got.SyncErrorCode != nil {
+				t.Errorf("SyncErrorCode want nil, got %q", *got.SyncErrorCode)
+			}
 			if !got.UpdatedAt.Equal(attachNow) {
 				t.Errorf("UpdatedAt want %v, got %v", attachNow, got.UpdatedAt)
 			}
@@ -446,6 +459,7 @@ func TestAttachTaskToEntry_UpdatesEntry(t *testing.T) {
 				t.Errorf("Description want unchanged %q, got %v", "writing tests", got.Description)
 			}
 
+			// syncError and syncCode are NULL
 			want := storedEntry{
 				taskPageID: sql.NullString{String: "task_new", Valid: true},
 				syncState:  "pending",

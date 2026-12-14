@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"math/rand/v2"
 	"os"
 	"os/signal"
@@ -41,12 +42,34 @@ func newSyncCmd(a *app) *cobra.Command {
 
 			retrySettings := sync.DefaultRetrySettings(rand.NewPCG(rand.Uint64(), rand.Uint64()))
 			results, err := sync.Run(ctx, a.db, notionClient, &syncClock{}, lockFilePath, retrySettings)
+
+			nonCancel := context.WithoutCancel(ctx)
+
+			// offline error should include pending and synced entry counts in error details
+			var cliErr *clierr.Error
+			if errors.As(err, &cliErr) && cliErr.Code == clierr.Offline {
+
+				// error reading summary shouldn't hide the offline error, but counts are omitted
+				summary, summaryErr := a.db.CountSummary(nonCancel)
+				if summaryErr != nil {
+					return &clierr.Error{Code: cliErr.Code, Message: cliErr.Message, Cause: summaryErr}
+				}
+
+				var syncedCount int
+				for _, r := range results {
+					if r.Status == sync.StatusSynced {
+						syncedCount++
+					}
+				}
+
+				return &clierr.Error{Code: cliErr.Code, Message: cliErr.Message, Details: map[string]any{"pending": summary.Pending, "synced": syncedCount}, Cause: err}
+			}
+
 			if err != nil {
 				return err
 			}
 
 			// block cancellation to avoid incomplete output
-			nonCancel := context.WithoutCancel(ctx)
 			summary, err := a.db.CountSummary(nonCancel)
 			if err != nil {
 				return err

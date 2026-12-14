@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -297,6 +298,51 @@ func TestRun_Sync_AbortsRun(t *testing.T) {
 				t.Errorf("pending after sync = %d, want 1", got)
 			}
 		})
+	}
+}
+
+// When Notion can't be reached on the run's first request, the run stops as offline, and the error
+// says how far it got: nothing synced and the entry still pending. A waiting entry isn't pending (§6.3, §8)
+func TestRun_Sync_NotionUnreachable_ReturnsCounts(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	seedAttachTask(t, dbPath)
+
+	// NewTestServer's in-memory network accepts every connection, even once the server is closed,
+	// so this needs NewServer's real loopback listener to get a refusal
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request to a closed server: %s %s", r.Method, r.URL.Path)
+	}))
+	url, client := s.URL, s.Client()
+	s.Close()
+
+	steps := [][]string{
+		{"start", "writing tests", "--task", attachTaskID, "--at", "2026-01-01T09:00:00Z"},
+		{"stop", "--at", "2026-01-01T10:00:00Z"},
+		{"start", "waiting for a task", "--at", "2026-01-01T11:00:00Z"},
+	}
+	for _, args := range steps {
+		code, _, stderr := runAgainstNotion(t, dbPath, url, client, args...)
+		if code != 0 {
+			t.Fatalf("%s = %d, want 0 (stderr: %q)", args[0], code, stderr)
+		}
+	}
+
+	code, stdout, stderr := runAgainstNotion(t, dbPath, url, client, "sync")
+	if code != 6 {
+		t.Fatalf("sync = %d, want 6 (stderr: %q)", code, stderr)
+	}
+	checkErrorDocument(t, stdout, stderr, clierr.Offline)
+
+	var doc struct {
+		Error struct {
+			Details map[string]int `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(stderr, &doc); err != nil {
+		t.Fatalf("unable to decode error document %q: %v", stderr, err)
+	}
+	if want := map[string]int{"synced": 0, "pending": 1}; !maps.Equal(doc.Error.Details, want) {
+		t.Errorf("error details = %v, want %v", doc.Error.Details, want)
 	}
 }
 

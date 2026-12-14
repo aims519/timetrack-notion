@@ -346,6 +346,92 @@ func TestRun_Sync_NotionUnreachable_ReturnsCounts(t *testing.T) {
 	}
 }
 
+// A blocked entry is left alone by a plain sync, and retried by --retry-blocked: it syncs (exit 0)
+// or is blocked again (exit 1) (§6.3, §8)
+func TestRun_Sync_RetryBlocked(t *testing.T) {
+	var (
+		dataSourceOK  = entriesLinkedTo("tasks-ds")
+		emptyQuery    = notionResponse{http.StatusOK, `{"object": "list", "results": [], "has_more": false, "next_cursor": null}`}
+		notFoundError = notionResponse{http.StatusNotFound, `{"object": "error", "status": 404, "code": "object_not_found", "message": "Could not find object."}`}
+		created       = notionResponse{http.StatusOK, `{"object": "page", "id": "entry-page-1"}`}
+	)
+
+	tests := []struct {
+		name       string
+		retry      notionResponse // the create when --retry-blocked runs
+		wantExit   int
+		wantState  string
+		wantStatus int // blocked entries in tt status afterwards
+	}{
+		{name: "syncs", retry: created, wantExit: 0, wantState: "synced", wantStatus: 0},
+		{name: "blocks_again", retry: notFoundError, wantExit: 1, wantState: "blocked", wantStatus: 1},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "test.db")
+			seedAttachTask(t, dbPath)
+
+			// Every create is looked up first, and a 404 on a create checks the data source again
+			s, requested := fakeNotionSequence(t, map[string][]notionResponse{
+				entriesDataSourcePath: {dataSourceOK},
+				entriesQueryPath:      {emptyQuery},
+				pagesPath:             {notFoundError, tc.retry},
+			})
+
+			steps := [][]string{
+				{"start", "writing tests", "--task", attachTaskID, "--at", "2026-01-01T09:00:00Z"},
+				{"stop", "--at", "2026-01-01T10:00:00Z"},
+			}
+			for _, args := range steps {
+				code, _, stderr := runAgainstNotion(t, dbPath, s.URL, s.Client(), args...)
+				if code != 0 {
+					t.Fatalf("%s = %d, want 0 (stderr: %q)", args[0], code, stderr)
+				}
+			}
+
+			code, stdout, stderr := runAgainstNotion(t, dbPath, s.URL, s.Client(), "sync")
+			if code != 1 {
+				t.Fatalf("first sync = %d, want 1 (stderr: %q)", code, stderr)
+			}
+			checkBlockedCode(t, stdout, "task_not_found")
+
+			// Without the flag the blocked entry isn't synced, so Notion isn't asked at all
+			before := len(requested())
+			code, _, stderr = runAgainstNotion(t, dbPath, s.URL, s.Client(), "sync")
+			if code != 0 {
+				t.Fatalf("plain sync = %d, want 0 (stderr: %q)", code, stderr)
+			}
+			if got := requested()[before:]; len(got) != 0 {
+				t.Errorf("plain sync requested %v, want nothing", got)
+			}
+
+			code, stdout, stderr = runAgainstNotion(t, dbPath, s.URL, s.Client(), "sync", "--retry-blocked")
+			if code != tc.wantExit {
+				t.Fatalf("sync --retry-blocked = %d, want %d (stderr: %q)", code, tc.wantExit, stderr)
+			}
+			if len(stderr) != 0 {
+				t.Errorf("sync --retry-blocked stderr = %q, want empty", stderr)
+			}
+
+			var doc struct {
+				Results []struct {
+					State string `json:"state"`
+				} `json:"results"`
+			}
+			if err := json.Unmarshal(stdout, &doc); err != nil {
+				t.Fatalf("unable to decode sync document %q: %v", stdout, err)
+			}
+			if len(doc.Results) != 1 || doc.Results[0].State != tc.wantState {
+				t.Errorf("results = %+v, want one %s entry", doc.Results, tc.wantState)
+			}
+			if got := runStatus(t).Counts.Blocked; got != tc.wantStatus {
+				t.Errorf("blocked after sync --retry-blocked = %d, want %d", got, tc.wantStatus)
+			}
+		})
+	}
+}
+
 // A 404 on a create or update checks the data source again: gone stops the run, and found blocks
 // only that entry, which exits 1 with the sync document and no error document (§6.3, §8)
 func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {

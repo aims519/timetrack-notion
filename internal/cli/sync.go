@@ -19,6 +19,7 @@ import (
 
 // newSyncCmd builds and returns a new instance of the sync command
 func newSyncCmd(a *app) *cobra.Command {
+	var retryBlocked bool
 	syncCmd := &cobra.Command{
 		Use:   "sync",
 		Short: "sync local tracked entries with Notion",
@@ -41,7 +42,8 @@ func newSyncCmd(a *app) *cobra.Command {
 			notionClient := notion.NewClient(a.notionBaseURL, token, a.notionHTTPClient)
 
 			retrySettings := sync.DefaultRetrySettings(rand.NewPCG(rand.Uint64(), rand.Uint64()))
-			results, err := sync.Run(ctx, a.db, notionClient, &syncClock{}, lockFilePath, retrySettings)
+			runSettings := sync.RunSettings{RetryBlocked: retryBlocked}
+			results, err := sync.Run(ctx, a.db, notionClient, &syncClock{}, lockFilePath, retrySettings, runSettings)
 
 			nonCancel := context.WithoutCancel(ctx)
 
@@ -94,6 +96,8 @@ func newSyncCmd(a *app) *cobra.Command {
 			return nil
 		},
 	}
+
+	syncCmd.Flags().BoolVar(&retryBlocked, "retry-blocked", false, "retry sync for entries previously marked as blocked")
 
 	return syncCmd
 }

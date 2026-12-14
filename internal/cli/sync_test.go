@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -418,6 +419,7 @@ func TestRun_Sync_UpdateRejected_RetrievesPage(t *testing.T) {
 			steps := [][]string{
 				{"start", "writing tests", "--task", attachTaskID, "--at", "2026-01-01T09:00:00Z"},
 				{"stop", "--at", "2026-01-01T10:00:00Z"},
+				{"start", "waiting for a task", "--at", "2026-01-01T11:00:00Z"},
 			}
 			for _, args := range steps {
 				code, _, stderr := runAgainstNotion(t, dbPath, s.URL, s.Client(), args...)
@@ -431,6 +433,14 @@ func TestRun_Sync_UpdateRejected_RetrievesPage(t *testing.T) {
 				t.Fatalf("sync = %d, want 0 (stderr: %q)", code, stderr)
 			}
 			checkBlockedCode(t, stdout, tc.wantBlocked)
+			checkSyncSummary(t, stdout, 1, 0)
+
+			// The blocked row must not be retried or included in the next run's results.
+			code, stdout, stderr = runAgainstNotion(t, dbPath, s.URL, s.Client(), "sync")
+			if code != 0 {
+				t.Fatalf("second sync = %d, want 0 (stderr: %q)", code, stderr)
+			}
+			checkSyncSummary(t, stdout, 0, 1)
 
 			want := []string{entriesDataSourcePath, entriesQueryPath, pagePath, pagePath}
 			if got := requested(); !slices.Equal(got, want) {
@@ -440,5 +450,24 @@ func TestRun_Sync_UpdateRejected_RetrievesPage(t *testing.T) {
 				t.Errorf("pending after sync = %d, want 0", got)
 			}
 		})
+	}
+}
+
+func checkSyncSummary(t *testing.T, stdout []byte, wantBlocked, wantStillBlocked int) {
+	t.Helper()
+
+	var doc struct {
+		Results []json.RawMessage `json:"results"`
+		Summary map[string]int    `json:"summary"`
+	}
+	if err := json.Unmarshal(stdout, &doc); err != nil {
+		t.Fatalf("unable to decode sync document %q: %v", stdout, err)
+	}
+	if doc.Results == nil || len(doc.Results) != wantBlocked {
+		t.Errorf("results = %v, want an array of %d results", doc.Results, wantBlocked)
+	}
+	want := map[string]int{"synced": 0, "failed": 0, "blocked": wantBlocked, "waiting": 1, "still_blocked": wantStillBlocked}
+	if !maps.Equal(doc.Summary, want) {
+		t.Errorf("summary = %v, want %v", doc.Summary, want)
 	}
 }

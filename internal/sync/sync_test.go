@@ -238,6 +238,7 @@ func TestUpdatePage_Errors(t *testing.T) {
 		{name: "data_source_gone", updateErr: pageNotFound, checkErr: pageNotFound, wantChecks: 1, wantRetrieves: 0, wantCode: clierr.NotFound, wantUnusable: true},
 		{name: "retrieve_server_error", updateErr: pageNotFound, retrieveErr: serverError, wantChecks: 1, wantRetrieves: 1, wantCode: clierr.Internal},
 		{name: "retrieve_offline", updateErr: pageNotFound, retrieveErr: networkFailure, wantChecks: 1, wantRetrieves: 1, wantCode: clierr.Offline},
+		{name: "retrieve_rate_limited", updateErr: pageNotFound, retrieveErr: rateLimited(2), wantChecks: 1, wantRetrieves: 1, wantCode: clierr.Offline},
 
 		// 400 on update: no data source check
 		{name: "rejected_trashed", updateErr: pageRejected, inTrash: true, wantChecks: 0, wantRetrieves: 1, wantCode: clierr.NotFound, wantMessage: "entry page trashed in Notion", wantRowMissing: true},
@@ -246,6 +247,7 @@ func TestUpdatePage_Errors(t *testing.T) {
 		{name: "rejected_not_trashed", updateErr: pageRejected, wantChecks: 0, wantRetrieves: 1, wantCode: clierr.Usage, wantMessage: "rejected request by Notion"},
 		{name: "rejected_retrieve_server_error", updateErr: pageRejected, retrieveErr: serverError, wantChecks: 0, wantRetrieves: 1, wantCode: clierr.Internal},
 		{name: "rejected_retrieve_offline", updateErr: pageRejected, retrieveErr: networkFailure, wantChecks: 0, wantRetrieves: 1, wantCode: clierr.Offline},
+		{name: "rejected_retrieve_rate_limited", updateErr: pageRejected, retrieveErr: rateLimited(2), wantChecks: 0, wantRetrieves: 1, wantCode: clierr.Offline},
 	}
 
 	for _, tc := range tests {
@@ -286,6 +288,9 @@ func TestUpdatePage_Errors(t *testing.T) {
 				return
 			}
 			checkCode(t, err, tc.wantCode)
+			if tc.retrieveErr != nil && !tc.wantRowMissing && !errors.Is(err, tc.retrieveErr) {
+				t.Errorf("updatePage() = %v, want retrieve error %v preserved", err, tc.retrieveErr)
+			}
 			if tc.wantMessage != "" {
 				checkMessage(t, err, tc.wantMessage)
 			}

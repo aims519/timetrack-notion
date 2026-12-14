@@ -2,12 +2,15 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/aims519/timetrack-notion/internal/clierr"
 	"github.com/aims519/timetrack-notion/internal/output"
 	"github.com/aims519/timetrack-notion/internal/store"
+	"github.com/aims519/timetrack-notion/internal/sync"
 )
 
 func marshalUTCTime(t *testing.T, utc output.UTCTime) string {
@@ -576,5 +579,55 @@ func TestMapDBStatus_RunningTaskShortID(t *testing.T) {
 	want := &output.TaskRef{PageID: taskPageID, ShortID: "837922", Name: "Write the sync engine"}
 	if !reflect.DeepEqual(got.Running.Task, want) {
 		t.Errorf("Running.Task = %+v, want %+v", got.Running.Task, want)
+	}
+}
+
+func TestMapSyncResults(t *testing.T) {
+	start := time.Date(2026, time.January, 1, 9, 0, 0, 0, time.UTC)
+	end := start.Add(72 * time.Minute)
+	description, task := "Write regression tests", "Sync reporting"
+	message := "entry page deleted in Notion"
+	code := sync.ErrorCodeRowMissing
+	results := []sync.Result{
+		{Entry: store.Entry{ID: "synced-entry", Description: &description, TaskName: &task, StartUTC: start, EndUTC: &end}, Status: sync.StatusSynced},
+		{Entry: store.Entry{ID: "blocked-entry", TaskName: &task}, Status: sync.StatusBlocked, SyncError: &message, SyncErrorCode: &code},
+		{Entry: store.Entry{ID: "failed-entry"}, Status: sync.StatusFailed},
+	}
+	want := []output.SyncResult{
+		{EntryID: "synced-entry", State: output.SyncResultSynced, Label: "Write regression tests", ElapsedMinutes: new(72)},
+		{EntryID: "blocked-entry", State: output.SyncResultBlocked, Label: "Sync reporting", Error: &output.SyncResultError{Code: output.SyncErrorCodeRowMissing, Message: message}},
+		{EntryID: "failed-entry", State: output.SyncResultFailed, Label: "(no description)", Error: &output.SyncResultError{}},
+	}
+
+	got, err := mapSyncResults(results)
+	if err != nil {
+		t.Fatalf("mapSyncResults() = %v, want nil error", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("mapSyncResults() returned %d results, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if !reflect.DeepEqual(got[i], want[i]) {
+			t.Errorf("result %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestMapSyncResults_UnknownStatus(t *testing.T) {
+	const unsupported sync.Status = "pending"
+	got, err := mapSyncResults([]sync.Result{
+		{Entry: store.Entry{ID: "valid-entry"}, Status: sync.StatusSynced},
+		{Entry: store.Entry{ID: "unexpected-entry"}, Status: unsupported},
+	})
+
+	var cliErr *clierr.Error
+	if !errors.As(err, &cliErr) || cliErr.Code != clierr.Internal {
+		t.Fatalf("mapSyncResults() error = %v, want internal error", err)
+	}
+	if status := cliErr.Details["sync_status"]; status != unsupported {
+		t.Errorf("error sync_status = %v, want %q", status, unsupported)
+	}
+	if got != nil {
+		t.Errorf("mapSyncResults() = %+v, want no partial output", got)
 	}
 }

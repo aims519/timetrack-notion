@@ -274,11 +274,12 @@ func TestRun_NotionErrorOnOneEntry(t *testing.T) {
 	tests := []struct {
 		name      string
 		err       error
-		wantState string
+		wantState Status
+		wantCode  ErrorCode
 	}{
-		{name: "bad_request", err: &clierr.Error{Code: clierr.Usage, Message: "rejected request by Notion"}, wantState: "blocked"},
-		{name: "not_found", err: &clierr.Error{Code: clierr.NotFound, Message: "object not found in Notion"}, wantState: "blocked"},
-		{name: "server_error", err: serverError, wantState: "failed"},
+		{name: "bad_request", err: &clierr.Error{Code: clierr.Usage, Message: "rejected request by Notion"}, wantState: StatusBlocked, wantCode: ErrorCodeBadRequest},
+		{name: "not_found", err: &clierr.Error{Code: clierr.NotFound, Message: "object not found in Notion"}, wantState: StatusBlocked, wantCode: ErrorCodeTaskNotFound},
+		{name: "server_error", err: serverError, wantState: StatusFailed, wantCode: ErrorCodeServerError},
 	}
 
 	for _, tc := range tests {
@@ -288,11 +289,22 @@ func TestRun_NotionErrorOnOneEntry(t *testing.T) {
 			good := seedStoppedEntry(t, st, nil, testStart.Add(2*time.Hour), testEnd.Add(2*time.Hour))
 			m := &fakeEntryManager{createdPageID: "page-good", createErr: map[string]error{bad.ID: tc.err}}
 
-			if _, err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings()); err != nil {
+			results, err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings())
+			if err != nil {
 				t.Fatalf("Run() = %v, want nil", err)
 			}
 
-			checkStored(t, st, bad.ID, tc.wantState, "")
+			checkStored(t, st, bad.ID, string(tc.wantState), "")
+			if len(results) != 2 {
+				t.Fatalf("Run() produced %d results, want 2", len(results))
+			}
+			failed, synced := results[0], results[1]
+			if failed.Entry.ID != bad.ID || failed.Status != tc.wantState || failed.SyncErrorCode == nil || *failed.SyncErrorCode != tc.wantCode {
+				t.Errorf("first result = %+v, want entry %s with state %s and code %s", failed, bad.ID, tc.wantState, tc.wantCode)
+			}
+			if synced.Entry.ID != good.ID || synced.Status != StatusSynced || synced.SyncError != nil || synced.SyncErrorCode != nil {
+				t.Errorf("second result = %+v, want synced entry %s without an error", synced, good.ID)
+			}
 			checkStored(t, st, good.ID, "synced", "page-good")
 		})
 	}

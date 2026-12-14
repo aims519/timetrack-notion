@@ -588,15 +588,17 @@ func TestMapSyncResults(t *testing.T) {
 	description, task := "Write regression tests", "Sync reporting"
 	message := "entry page deleted in Notion"
 	code := sync.ErrorCodeRowMissing
+	failedMessage := "Notion server error"
+	failedCode := sync.ErrorCodeServerError
 	results := []sync.Result{
 		{Entry: store.Entry{ID: "synced-entry", Description: &description, TaskName: &task, StartUTC: start, EndUTC: &end}, Status: sync.StatusSynced},
 		{Entry: store.Entry{ID: "blocked-entry", TaskName: &task}, Status: sync.StatusBlocked, SyncError: &message, SyncErrorCode: &code},
-		{Entry: store.Entry{ID: "failed-entry"}, Status: sync.StatusFailed},
+		{Entry: store.Entry{ID: "failed-entry"}, Status: sync.StatusFailed, SyncError: &failedMessage, SyncErrorCode: &failedCode},
 	}
 	want := []output.SyncResult{
 		{EntryID: "synced-entry", State: output.SyncResultSynced, Label: "Write regression tests", ElapsedMinutes: new(72)},
 		{EntryID: "blocked-entry", State: output.SyncResultBlocked, Label: "Sync reporting", Error: &output.SyncResultError{Code: output.SyncErrorCodeRowMissing, Message: message}},
-		{EntryID: "failed-entry", State: output.SyncResultFailed, Label: "(no description)", Error: &output.SyncResultError{}},
+		{EntryID: "failed-entry", State: output.SyncResultFailed, Label: "(no description)", Error: &output.SyncResultError{Code: output.SyncErrorCodeServerError, Message: failedMessage}},
 	}
 
 	got, err := mapSyncResults(results)

@@ -52,7 +52,7 @@ func newSyncCmd(a *app) *cobra.Command {
 				// error reading summary shouldn't hide the offline error, but counts are omitted
 				summary, summaryErr := a.db.CountSummary(nonCancel)
 				if summaryErr != nil {
-					return &clierr.Error{Code: cliErr.Code, Message: cliErr.Message, Cause: summaryErr}
+					return &clierr.Error{Code: cliErr.Code, Message: cliErr.Message, Cause: errors.Join(err, summaryErr)}
 				}
 
 				var syncedCount int

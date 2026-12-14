@@ -86,7 +86,7 @@ func TestRun_Errors(t *testing.T) {
 			if n := m.requests(); n != 0 {
 				t.Errorf("Run() made %d Notion requests, want 0", n)
 			}
-			checkStored(t, st, entry.ID, "pending", "")
+			checkStored(t, st, entry.ID, "pending", "", "")
 		})
 	}
 }
@@ -132,7 +132,7 @@ func TestRun_CreatesPageForNewEntry(t *testing.T) {
 		t.Errorf("CreateEntryPage(%+v), want (%+v)", got, want)
 	}
 
-	checkStored(t, st, entry.ID, "synced", "page-1")
+	checkStored(t, st, entry.ID, "synced", "page-1", "")
 }
 
 // Title is the description, else the task name (§5)
@@ -190,7 +190,7 @@ func TestRun_AdoptsPageFoundByLocalID(t *testing.T) {
 		t.Errorf("UpdateEntryPage page ID = %q, want %q", got, "page-existing")
 	}
 
-	checkStored(t, st, entry.ID, "synced", "page-existing")
+	checkStored(t, st, entry.ID, "synced", "page-existing", "")
 }
 
 // An entry with a stored page ID is updated directly, without a lookup (§6.2). The lookup
@@ -207,7 +207,7 @@ func TestRun_EntryWithPageID_UpdatesDirectly(t *testing.T) {
 	if _, err := st.AttachTaskToEntry(t.Context(), entry.ID, testTaskID, runClock(time.Minute).NowUTC()); err != nil {
 		t.Fatalf("AttachTaskToEntry(): %v", err)
 	}
-	checkStored(t, st, entry.ID, "pending", "page-1")
+	checkStored(t, st, entry.ID, "pending", "page-1", "")
 
 	// The lookup finds nothing, as it would for a row the user has trashed
 	m := &fakeEntryManager{createdPageID: "page-duplicate"}
@@ -225,7 +225,7 @@ func TestRun_EntryWithPageID_UpdatesDirectly(t *testing.T) {
 		t.Errorf("UpdateEntryPage calls = %+v, want one for page-1", m.updates)
 	}
 
-	checkStored(t, st, entry.ID, "synced", "page-1")
+	checkStored(t, st, entry.ID, "synced", "page-1", "")
 }
 
 // An entry edited while its create is in flight stays pending and is left out of the run's
@@ -248,7 +248,7 @@ func TestRun_EditedDuringSync_StaysPending(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first Run() = %v, want nil", err)
 	}
-	checkStored(t, st, entry.ID, "pending", "")
+	checkStored(t, st, entry.ID, "pending", "", "")
 	// The outcome wasn't saved, so the run doesn't report it (§8)
 	if len(results) != 0 {
 		t.Errorf("first Run() results = %+v, want none", results)
@@ -262,7 +262,7 @@ func TestRun_EditedDuringSync_StaysPending(t *testing.T) {
 	if len(next.creates) != 0 {
 		t.Errorf("CreateEntryPage called %d times on the next run, want 0", len(next.creates))
 	}
-	checkStored(t, st, entry.ID, "synced", "page-1")
+	checkStored(t, st, entry.ID, "synced", "page-1", "")
 	// The next run reports the entry's real outcome
 	if len(results) != 1 || results[0].Entry.ID != entry.ID || results[0].Status != StatusSynced {
 		t.Errorf("second Run() results = %+v, want one synced result for %s", results, entry.ID)
@@ -294,7 +294,7 @@ func TestRun_NotionErrorOnOneEntry(t *testing.T) {
 				t.Fatalf("Run() = %v, want nil", err)
 			}
 
-			checkStored(t, st, bad.ID, string(tc.wantState), "")
+			checkStored(t, st, bad.ID, string(tc.wantState), "", string(tc.wantCode))
 			if len(results) != 2 {
 				t.Fatalf("Run() produced %d results, want 2", len(results))
 			}
@@ -305,7 +305,7 @@ func TestRun_NotionErrorOnOneEntry(t *testing.T) {
 			if synced.Entry.ID != good.ID || synced.Status != StatusSynced || synced.SyncError != nil || synced.SyncErrorCode != nil {
 				t.Errorf("second result = %+v, want synced entry %s without an error", synced, good.ID)
 			}
-			checkStored(t, st, good.ID, "synced", "page-good")
+			checkStored(t, st, good.ID, "synced", "page-good", "")
 		})
 	}
 }
@@ -319,14 +319,14 @@ func TestRun_RetriesFailedEntry(t *testing.T) {
 	if _, err := Run(t.Context(), st, failing, runClock(0), lockPath, testRetrySettings()); err != nil {
 		t.Fatalf("first Run() = %v, want nil", err)
 	}
-	checkStored(t, st, entry.ID, "failed", "")
+	checkStored(t, st, entry.ID, "failed", "", "server_error")
 
 	m := &fakeEntryManager{createdPageID: "page-1"}
 	if _, err := Run(t.Context(), st, m, runClock(time.Minute), lockPath, testRetrySettings()); err != nil {
 		t.Fatalf("second Run() = %v, want nil", err)
 	}
 
-	checkStored(t, st, entry.ID, "synced", "page-1")
+	checkStored(t, st, entry.ID, "synced", "page-1", "")
 }
 
 // A rejected token stops the run without recording a result, so the entry that hit it and every
@@ -355,8 +355,8 @@ func TestRun_AbortsRun(t *testing.T) {
 			if len(m.creates) != 1 {
 				t.Errorf("CreateEntryPage called %d times, want 1", len(m.creates))
 			}
-			checkStored(t, st, first.ID, "pending", "")
-			checkStored(t, st, second.ID, "pending", "")
+			checkStored(t, st, first.ID, "pending", "", "")
+			checkStored(t, st, second.ID, "pending", "", "")
 		})
 	}
 }
@@ -374,6 +374,7 @@ func TestRun_RateLimited_Retries(t *testing.T) {
 		wantSleeps   []time.Duration
 		wantState    string
 		wantPageID   string
+		wantCode     string // the stored sync_error_code
 	}{
 		{
 			name:         "every_attempt",
@@ -382,6 +383,7 @@ func TestRun_RateLimited_Retries(t *testing.T) {
 			// No wait after the last attempt: nothing follows it
 			wantSleeps: slices.Repeat([]time.Duration{2 * time.Second}, testRetrySettings().maxAttempts-1),
 			wantState:  "failed",
+			wantCode:   "rate_limited",
 		},
 		{
 			name:         "once_then_success",
@@ -425,8 +427,8 @@ func TestRun_RateLimited_Retries(t *testing.T) {
 				t.Errorf("waits = %v, want %v", c.sleeps, tc.wantSleeps)
 			}
 
-			checkStored(t, st, limited.ID, tc.wantState, tc.wantPageID)
-			checkStored(t, st, next.ID, "synced", "page-1")
+			checkStored(t, st, limited.ID, tc.wantState, tc.wantPageID, tc.wantCode)
+			checkStored(t, st, next.ID, "synced", "page-1", "")
 		})
 	}
 }
@@ -474,7 +476,7 @@ func TestRun_RateLimited_Backoff(t *testing.T) {
 					t.Errorf("wait %d = %v, want at least 0 and below %v", i+1, wait, tc.wantBounds[i])
 				}
 			}
-			checkStored(t, st, limited.ID, "failed", "")
+			checkStored(t, st, limited.ID, "failed", "", "rate_limited")
 		})
 	}
 }
@@ -498,6 +500,7 @@ func TestRun_ServerError_Retries(t *testing.T) {
 		wantBounds   []time.Duration // one per wait
 		wantState    string
 		wantPageID   string
+		wantCode     string // the stored sync_error_code
 	}{
 		{
 			name:         "every_attempt",
@@ -506,6 +509,7 @@ func TestRun_ServerError_Retries(t *testing.T) {
 			wantCreates:  testRetrySettings().maxAttempts,
 			wantBounds:   []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second},
 			wantState:    "failed",
+			wantCode:     "server_error",
 		},
 		{
 			name:         "once_then_success",
@@ -527,7 +531,7 @@ func TestRun_ServerError_Retries(t *testing.T) {
 			wantState:    "synced",
 			wantPageID:   "page-saved",
 		},
-		{name: "not_retryable", createErr: unparseable, wantAttempts: 1, wantCreates: 1, wantState: "failed"},
+		{name: "not_retryable", createErr: unparseable, wantAttempts: 1, wantCreates: 1, wantState: "failed", wantCode: "server_error"},
 	}
 
 	for _, tc := range tests {
@@ -583,8 +587,8 @@ func TestRun_ServerError_Retries(t *testing.T) {
 				}
 			}
 
-			checkStored(t, st, erroring.ID, tc.wantState, tc.wantPageID)
-			checkStored(t, st, next.ID, "synced", "page-1")
+			checkStored(t, st, erroring.ID, tc.wantState, tc.wantPageID, tc.wantCode)
+			checkStored(t, st, next.ID, "synced", "page-1", "")
 		})
 	}
 }
@@ -605,8 +609,8 @@ func TestRun_RateLimited_CancelledDuringWait(t *testing.T) {
 	if len(m.creates) != 1 {
 		t.Errorf("CreateEntryPage called %d times, want 1", len(m.creates))
 	}
-	checkStored(t, st, limited.ID, "pending", "")
-	checkStored(t, st, next.ID, "pending", "")
+	checkStored(t, st, limited.ID, "pending", "", "")
+	checkStored(t, st, next.ID, "pending", "", "")
 }
 
 // A network failure mid-run is retried with backoff. testRetrySettings().maxNetworkFailures in a
@@ -749,7 +753,7 @@ func TestRun_NetworkFailures(t *testing.T) {
 				if tc.wantStates[i] == "synced" {
 					wantPageID = "page-1"
 				}
-				checkStored(t, st, id, tc.wantStates[i], wantPageID)
+				checkStored(t, st, id, tc.wantStates[i], wantPageID, "")
 			}
 		})
 	}
@@ -872,7 +876,7 @@ func TestRun_CancelledDuringEntry(t *testing.T) {
 				if tc.wantStates[i] == "synced" {
 					wantPageID = "page-1"
 				}
-				checkStored(t, st, id, tc.wantStates[i], wantPageID)
+				checkStored(t, st, id, tc.wantStates[i], wantPageID, "")
 			}
 		})
 	}
@@ -949,7 +953,7 @@ func TestRun_DataSourceCheck_Retries(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Run() = %v, want nil", err)
 				}
-				checkStored(t, st, entry.ID, tc.wantState, "page-1")
+				checkStored(t, st, entry.ID, tc.wantState, "page-1", "")
 				return
 			}
 
@@ -957,7 +961,7 @@ func TestRun_DataSourceCheck_Retries(t *testing.T) {
 			if n := len(m.finds) + len(m.creates) + len(m.updates); n != 0 {
 				t.Errorf("Run() made %d entry requests after a failed check, want 0", n)
 			}
-			checkStored(t, st, entry.ID, tc.wantState, "")
+			checkStored(t, st, entry.ID, tc.wantState, "", "")
 		})
 	}
 }
@@ -1019,7 +1023,7 @@ func TestRun_DataSourceCheck_Cancelled(t *testing.T) {
 			if n := len(m.finds) + len(m.creates) + len(m.updates); n != 0 {
 				t.Errorf("Run() made %d entry requests after a cancelled check, want 0", n)
 			}
-			checkStored(t, st, entry.ID, "pending", "")
+			checkStored(t, st, entry.ID, "pending", "", "")
 		})
 	}
 }
@@ -1058,7 +1062,7 @@ func TestRun_DataSourceCheck(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Run() = %v, want nil", err)
 				}
-				checkStored(t, st, entry.ID, "synced", "page-1")
+				checkStored(t, st, entry.ID, "synced", "page-1", "")
 				return
 			}
 
@@ -1069,7 +1073,7 @@ func TestRun_DataSourceCheck(t *testing.T) {
 			if n := len(m.finds) + len(m.creates) + len(m.updates); n != 0 {
 				t.Errorf("Run() made %d entry requests after a failed check, want 0", n)
 			}
-			checkStored(t, st, entry.ID, "pending", "")
+			checkStored(t, st, entry.ID, "pending", "", "")
 		})
 	}
 }
@@ -1121,8 +1125,8 @@ func TestRun_DataSourceUnusableDuringRun(t *testing.T) {
 			if len(m.creates) != 0 {
 				t.Errorf("CreateEntryPage called %d times, want 0", len(m.creates))
 			}
-			checkStored(t, st, first.ID, "pending", "")
-			checkStored(t, st, second.ID, "pending", "")
+			checkStored(t, st, first.ID, "pending", "", "")
+			checkStored(t, st, second.ID, "pending", "", "")
 		})
 	}
 }
@@ -1139,14 +1143,15 @@ func TestRun_PageNotFound_RechecksDataSource(t *testing.T) {
 		recheckInTrash bool
 		wantCode       clierr.ErrorCode // empty when the run carries on
 		wantFirstState string           // the first entry's state when the run carries on
+		wantFirstCode  string           // and its stored sync_error_code
 		wantAttempts   int              // attempts at the first entry, 0 meaning 1
 	}{
 		{name: "create_data_source_gone", recheckErr: pageNotFound, wantCode: clierr.NotFound},
 		{name: "create_data_source_trashed", recheckInTrash: true, wantCode: clierr.NotFound},
-		{name: "create_data_source_fine", wantFirstState: "blocked"},
+		{name: "create_data_source_fine", wantFirstState: "blocked", wantFirstCode: "task_not_found"},
 		{name: "update_data_source_gone", onUpdate: true, recheckErr: pageNotFound, wantCode: clierr.NotFound},
 		{name: "update_data_source_trashed", onUpdate: true, recheckInTrash: true, wantCode: clierr.NotFound},
-		{name: "update_data_source_fine", onUpdate: true, wantFirstState: "blocked"},
+		{name: "update_data_source_fine", onUpdate: true, wantFirstState: "blocked", wantFirstCode: "task_not_found"},
 		{
 			name:       "recheck_offline",
 			recheckErr: &clierr.Error{Code: clierr.Offline, Message: "unable to communicate with Notion"},
@@ -1159,6 +1164,7 @@ func TestRun_PageNotFound_RechecksDataSource(t *testing.T) {
 			name:           "recheck_server_error",
 			recheckErr:     serverError,
 			wantFirstState: "failed",
+			wantFirstCode:  "server_error",
 			wantAttempts:   testRetrySettings().maxAttempts,
 		},
 	}
@@ -1204,16 +1210,16 @@ func TestRun_PageNotFound_RechecksDataSource(t *testing.T) {
 				if n := len(m.creates) + len(m.updates); n != 1 {
 					t.Errorf("made %d creates and updates, want 1", n)
 				}
-				checkStored(t, st, first.ID, "pending", "")
-				checkStored(t, st, second.ID, "pending", "")
+				checkStored(t, st, first.ID, "pending", "", "")
+				checkStored(t, st, second.ID, "pending", "", "")
 				return
 			}
 
 			if err != nil {
 				t.Fatalf("Run() = %v, want nil", err)
 			}
-			checkStored(t, st, first.ID, tc.wantFirstState, "")
-			checkStored(t, st, second.ID, "synced", "page-second")
+			checkStored(t, st, first.ID, tc.wantFirstState, "", tc.wantFirstCode)
+			checkStored(t, st, second.ID, "synced", "page-second", "")
 		})
 	}
 }

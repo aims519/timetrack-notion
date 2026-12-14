@@ -19,6 +19,7 @@ func (s *Store) PendingEntries(ctx context.Context, contextID string) ([]Entry, 
 		tasks.name,
 		entry_page_id,
 		sync_state,
+		sync_error_code,
 		updated_at,
 		deleted_at
 		FROM entries
@@ -68,7 +69,7 @@ func (s *Store) SyncAttempt(ctx context.Context, entryID string, attemptedAtUTC 
 }
 
 // CompleteSync updates an entry row's sync status following an attempt
-func (s *Store) CompleteSync(ctx context.Context, entryID, syncState string, syncError, entryPageID *string, lastUpdatedAt time.Time, syncedAt *time.Time) (bool, error) {
+func (s *Store) CompleteSync(ctx context.Context, entryID, syncState string, syncError, syncErrorCode, entryPageID *string, lastUpdatedAt time.Time, syncedAt *time.Time) (bool, error) {
 	var syncedAtFormatted *string
 	if syncedAt != nil {
 		syncedAtStr := ToDBString(*syncedAt)
@@ -79,10 +80,11 @@ func (s *Store) CompleteSync(ctx context.Context, entryID, syncState string, syn
 		SET entry_page_id = COALESCE(?1, entry_page_id),
 		sync_state = ?2,
 		sync_error = ?3,
-		synced_at = ?4
-		WHERE id = ?6
-		AND (updated_at = ?5) -- entries updated since the sync read it should remain pending
-	`, entryPageID, syncState, syncError, syncedAtFormatted, ToDBString(lastUpdatedAt), entryID)
+		sync_error_code = ?4,
+		synced_at = ?5
+		WHERE id = ?7
+		AND (updated_at = ?6) -- entries updated since the sync read it should remain pending
+	`, entryPageID, syncState, syncError, syncErrorCode, syncedAtFormatted, ToDBString(lastUpdatedAt), entryID)
 	if err != nil {
 		return false, &clierr.Error{Code: clierr.Internal, Message: "error updating entries row", Cause: err}
 	}

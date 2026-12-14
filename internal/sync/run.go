@@ -109,7 +109,12 @@ func Run(ctx context.Context, s *store.Store, m notionEntryManager, clock clock,
 		networkErrorCount = 0
 
 		// update db entry with synced_at, sync_error, sync_state
-		updated, err := s.CompleteSync(ctxNoCancel, p.ID, string(result.Status), result.SyncError, result.EntryPageID, p.UpdatedAt, result.SyncedAt)
+		var syncErrorCode *string
+		if result.SyncErrorCode != nil {
+			code := string(*result.SyncErrorCode)
+			syncErrorCode = &code
+		}
+		updated, err := s.CompleteSync(ctxNoCancel, p.ID, string(result.Status), result.SyncError, syncErrorCode, result.EntryPageID, p.UpdatedAt, result.SyncedAt)
 		if err != nil {
 			return results, err
 		}

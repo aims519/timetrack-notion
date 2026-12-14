@@ -301,7 +301,7 @@ func TestRun_Sync_AbortsRun(t *testing.T) {
 }
 
 // A 404 on a create or update checks the data source again: gone stops the run, and found blocks
-// only that entry (§6.3)
+// only that entry, which exits 1 with the sync document and no error document (§6.3, §8)
 func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 	var (
 		dataSourceOK  = entriesLinkedTo("tasks-ds")
@@ -317,7 +317,7 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 		pagePath    string
 		recheck     notionResponse
 		wantExit    int
-		wantCode    clierr.ErrorCode
+		wantCode    clierr.ErrorCode // the error document's code; none for exit 1 (sync_partial)
 		wantPending int
 		// An update's 404 with the data source fine retrieves the entry's page, on the same path, to
 		// tell a row gone for good from a missing task (§6.1)
@@ -326,10 +326,10 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 	}{
 		{name: "create_data_source_gone", query: emptyQuery, pagePath: pagesPath, recheck: notFoundError, wantExit: 3, wantCode: clierr.NotFound, wantPending: 1},
 		// A create's 404 can only be the task, as the row doesn't exist yet
-		{name: "create_data_source_fine", query: emptyQuery, pagePath: pagesPath, recheck: dataSourceOK, wantExit: 0, wantPending: 0, wantBlocked: "task_not_found"},
+		{name: "create_data_source_fine", query: emptyQuery, pagePath: pagesPath, recheck: dataSourceOK, wantExit: 1, wantPending: 0, wantBlocked: "task_not_found"},
 		{name: "update_data_source_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: notFoundError, wantExit: 3, wantCode: clierr.NotFound, wantPending: 1},
-		{name: "update_row_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: dataSourceOK, wantExit: 0, wantPending: 0, retrieve: &notFoundError, wantBlocked: "row_missing"},
-		{name: "update_task_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: dataSourceOK, wantExit: 0, wantPending: 0, retrieve: &pageExists, wantBlocked: "task_not_found"},
+		{name: "update_row_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: dataSourceOK, wantExit: 1, wantPending: 0, retrieve: &notFoundError, wantBlocked: "row_missing"},
+		{name: "update_task_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: dataSourceOK, wantExit: 1, wantPending: 0, retrieve: &pageExists, wantBlocked: "task_not_found"},
 	}
 
 	for _, tc := range tests {
@@ -362,8 +362,10 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 			if code != tc.wantExit {
 				t.Fatalf("sync = %d, want %d (stderr: %q)", code, tc.wantExit, stderr)
 			}
-			if tc.wantExit != 0 {
+			if tc.wantCode != "" {
 				checkErrorDocument(t, stdout, stderr, tc.wantCode)
+			} else if len(stderr) != 0 {
+				t.Errorf("sync stderr = %q, want empty", stderr)
 			}
 			if tc.wantBlocked != "" {
 				checkBlockedCode(t, stdout, tc.wantBlocked)
@@ -385,7 +387,8 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 
 // A 400 on an update could be a trashed row, so the entry's page is retrieved, on the same path,
 // without checking the data source again: trashed blocks the entry as row_missing, and otherwise
-// the 400 stands as bad_request (§6.1)
+// the 400 stands as bad_request (§6.1). The run that blocks it exits 1 with no error document,
+// and a later run, where it's only still blocked, exits 0 (§8)
 func TestRun_Sync_UpdateRejected_RetrievesPage(t *testing.T) {
 	var (
 		dataSourceOK = entriesLinkedTo("tasks-ds")
@@ -429,8 +432,11 @@ func TestRun_Sync_UpdateRejected_RetrievesPage(t *testing.T) {
 			}
 
 			code, stdout, stderr := runAgainstNotion(t, dbPath, s.URL, s.Client(), "sync")
-			if code != 0 {
-				t.Fatalf("sync = %d, want 0 (stderr: %q)", code, stderr)
+			if code != 1 {
+				t.Fatalf("sync = %d, want 1 (stderr: %q)", code, stderr)
+			}
+			if len(stderr) != 0 {
+				t.Errorf("sync stderr = %q, want empty", stderr)
 			}
 			checkBlockedCode(t, stdout, tc.wantBlocked)
 			checkSyncSummary(t, stdout, 1, 0)

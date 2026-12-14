@@ -57,7 +57,18 @@ func newSyncCmd(a *app) *cobra.Command {
 				return err
 			}
 			doc := output.NewSyncDoc(mapped, summary.Waiting, summary.Blocked, nil)
-			return output.Write(cmd.OutOrStdout(), cmd.ErrOrStderr(), *a.format, doc, loc)
+			err = output.Write(cmd.OutOrStdout(), cmd.ErrOrStderr(), *a.format, doc, loc)
+
+			if err != nil {
+				return err
+			}
+
+			// return partial sync error here if applicable
+			if doc.Summary.Failed > 0 || doc.Summary.Blocked > 0 {
+				return &clierr.Error{Code: clierr.SyncPartial, Message: "some entries failed or were blocked in this run"}
+			}
+
+			return nil
 		},
 	}
 

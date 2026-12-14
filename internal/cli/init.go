@@ -189,7 +189,7 @@ func newInitCmd(a *app) *cobra.Command {
 			}
 
 			// Query waiting entries
-			waitingCount, err := a.db.WaitingEntriesCount(cmd.Context())
+			summary, err := a.db.CountSummary(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -202,7 +202,7 @@ func newInitCmd(a *app) *cobra.Command {
 				EntriesDataSourceID:  updatedContext.EntriesDataSourceID,
 				DefaultProjectPageID: updatedContext.DefaultProjectPageID,
 				PropertyMap:          updatedContext.PropertyMap,
-			}, waitingCount, allWarnings)
+			}, summary.Waiting, allWarnings)
 
 			return output.Write(cmd.OutOrStdout(), cmd.ErrOrStderr(), *a.format, doc, loc)
 		},

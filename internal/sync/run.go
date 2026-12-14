@@ -31,15 +31,15 @@ type notionEntryManager interface {
 
 // Run executes all pending sync operations from the database. Will fail with sync_busy
 // if another process holds the lock
-func Run(ctx context.Context, s *store.Store, m notionEntryManager, clock clock, lockPath string, retrySettings RetrySettings) error {
+func Run(ctx context.Context, s *store.Store, m notionEntryManager, clock clock, lockPath string, retrySettings RetrySettings) ([]Result, error) {
 	fileLock := flock.New(lockPath)
 
 	success, err := fileLock.TryLock()
 	if err != nil {
-		return &clierr.Error{Code: clierr.Internal, Message: "unable to acquire sync lock", Cause: err, Details: map[string]any{"lock_path": lockPath}}
+		return nil, &clierr.Error{Code: clierr.Internal, Message: "unable to acquire sync lock", Cause: err, Details: map[string]any{"lock_path": lockPath}}
 	}
 	if !success {
-		return &clierr.Error{Code: clierr.SyncBusy, Message: "another sync operation is in progress"}
+		return nil, &clierr.Error{Code: clierr.SyncBusy, Message: "another sync operation is in progress"}
 	}
 
 	defer func() { _ = fileLock.Unlock() }()
@@ -48,18 +48,18 @@ func Run(ctx context.Context, s *store.Store, m notionEntryManager, clock clock,
 	// Fetch pending entries from Notion
 	notionContext, err := s.NotionContext(ctx, store.DefaultContextID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if notionContext.EntriesDataSourceID == nil {
-		return &clierr.Error{Code: clierr.NotInitialised, Message: "Notion context not fully initialised, run 'tt init'"}
+		return nil, &clierr.Error{Code: clierr.NotInitialised, Message: "Notion context not fully initialised, run 'tt init'"}
 	}
 
 	pending, err := s.PendingEntries(ctx, store.DefaultContextID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(pending) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	// track consecutive network failures, abort the run if threshold is met
@@ -73,53 +73,59 @@ func Run(ctx context.Context, s *store.Store, m notionEntryManager, clock clock,
 		return nil, checkDataSource(ctx, m, *notionContext.EntriesDataSourceID)
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// Process each pending entry. ctxNoCancel where requests need to be allowed to complete
 	ctxNoCancel := context.WithoutCancel(ctx)
+	results := []Result{}
 	for _, p := range pending {
 		// cancellation takes effect here, between entries
 		if err := ctx.Err(); errors.Is(err, context.Canceled) {
-			return cancelled(err)
+			return results, cancelled(err)
 		}
 
 		// set create_attempted_at, outside of retry logic
 		err := s.SyncAttempt(ctxNoCancel, p.ID, attemptedAtUTC)
 		if err != nil {
-			return err
+			return results, err
 		}
 
-		result, err := withRetry(ctx, clock, retrySettings, &networkErrorCount, func() (syncResult, error) {
+		result, err := withRetry(ctx, clock, retrySettings, &networkErrorCount, func() (Result, error) {
 			return syncPendingEntry(ctxNoCancel, *notionContext.EntriesDataSourceID, p, m, clock)
 		})
 		if err != nil && networkErrorCount >= retrySettings.maxNetworkFailures {
-			return err
+			return results, err
 		}
 		if err != nil {
-			result, err = handleSyncError(err)
+			result, err = handleSyncError(p, err)
 		}
 
 		if err != nil {
-			return err
+			return results, err
 		}
 
 		// reset network failure counter following success
 		networkErrorCount = 0
 
 		// update db entry with synced_at, sync_error, sync_state
-		_, err = s.CompleteSync(ctxNoCancel, p.ID, result.Status, result.SyncError, result.EntryPageID, p.UpdatedAt, result.SyncedAt)
+		updated, err := s.CompleteSync(ctxNoCancel, p.ID, string(result.Status), result.SyncError, result.EntryPageID, p.UpdatedAt, result.SyncedAt)
 		if err != nil {
-			return err
+			return results, err
+		}
+
+		// record outcome only if state update written
+		if updated {
+			results = append(results, result)
 		}
 	}
 
 	// covers cancellation sent during successful processing of last pending entry
 	if err := ctx.Err(); errors.Is(err, context.Canceled) {
-		return cancelled(err)
+		return results, cancelled(err)
 	}
 
-	return nil
+	return results, nil
 }
 
 // cancelled is a helper that returns a cancelled error since it's needed in several places

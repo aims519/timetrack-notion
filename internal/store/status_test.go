@@ -61,7 +61,7 @@ func TestReadStatus_EmptyDatabase(t *testing.T) {
 	if len(got.TodayEntries) != 0 {
 		t.Errorf("TodayEntries want none, got %+v", got.TodayEntries)
 	}
-	if got.CountSummary != (CountSummary{}) {
+	if got.CountSummary != (SyncCountSummary{}) {
 		t.Errorf("CountSummary want all zero, got %+v", got.CountSummary)
 	}
 }
@@ -239,19 +239,19 @@ func TestReadStatus_CountSummary(t *testing.T) {
 	tests := []struct {
 		name    string
 		entries []statusEntry
-		want    CountSummary
+		want    SyncCountSummary
 	}{
-		{"stopped_with_task", []statusEntry{{id: "a", start: start, end: end, taskID: task}}, CountSummary{Pending: 1}},
+		{"stopped_with_task", []statusEntry{{id: "a", start: start, end: end, taskID: task}}, SyncCountSummary{Pending: 1}},
 		// failed is retried next run, so it counts as pending (§2)
-		{"failed", []statusEntry{{id: "a", start: start, end: end, taskID: task, syncState: "failed"}}, CountSummary{Pending: 1}},
-		{"synced", []statusEntry{{id: "a", start: start, end: end, taskID: task, syncState: "synced"}}, CountSummary{}},
-		{"blocked", []statusEntry{{id: "a", start: start, end: end, taskID: task, syncState: "blocked"}}, CountSummary{Blocked: 1}},
-		{"stopped_no_task", []statusEntry{{id: "a", start: start, end: end}}, CountSummary{Waiting: 1}},
-		{"running_with_task", []statusEntry{{id: runningID, start: start, taskID: task}}, CountSummary{Waiting: 1}},
-		{"running_no_task", []statusEntry{{id: runningID, start: start}}, CountSummary{Waiting: 1}},
+		{"failed", []statusEntry{{id: "a", start: start, end: end, taskID: task, syncState: "failed"}}, SyncCountSummary{Pending: 1}},
+		{"synced", []statusEntry{{id: "a", start: start, end: end, taskID: task, syncState: "synced"}}, SyncCountSummary{}},
+		{"blocked", []statusEntry{{id: "a", start: start, end: end, taskID: task, syncState: "blocked"}}, SyncCountSummary{Blocked: 1}},
+		{"stopped_no_task", []statusEntry{{id: "a", start: start, end: end}}, SyncCountSummary{Waiting: 1}},
+		{"running_with_task", []statusEntry{{id: runningID, start: start, taskID: task}}, SyncCountSummary{Waiting: 1}},
+		{"running_no_task", []statusEntry{{id: runningID, start: start}}, SyncCountSummary{Waiting: 1}},
 		// A tombstoned entry is pending until its row is archived (§2)
-		{"tombstoned", []statusEntry{{id: "a", start: start, end: end, taskID: task, deletedAt: end}}, CountSummary{Pending: 1}},
-		{"tombstoned_synced", []statusEntry{{id: "a", start: start, end: end, taskID: task, syncState: "synced", deletedAt: end}}, CountSummary{}},
+		{"tombstoned", []statusEntry{{id: "a", start: start, end: end, taskID: task, deletedAt: end}}, SyncCountSummary{Pending: 1}},
+		{"tombstoned_synced", []statusEntry{{id: "a", start: start, end: end, taskID: task, syncState: "synced", deletedAt: end}}, SyncCountSummary{}},
 		{"mixed", []statusEntry{
 			{id: "a", start: start, end: end, taskID: task},
 			{id: "b", start: start, end: end, taskID: task, syncState: "failed"},
@@ -259,7 +259,7 @@ func TestReadStatus_CountSummary(t *testing.T) {
 			{id: "d", start: start, end: end, taskID: task, syncState: "blocked"},
 			{id: "e", start: start, end: end},
 			{id: runningID, start: end},
-		}, CountSummary{Pending: 2, Blocked: 1, Waiting: 2}},
+		}, SyncCountSummary{Pending: 2, Blocked: 1, Waiting: 2}},
 	}
 
 	for _, tc := range tests {
@@ -278,7 +278,7 @@ func TestReadStatus_CountSummary(t *testing.T) {
 	}
 }
 
-func TestWaitingEntriesCount(t *testing.T) {
+func TestCountSummary(t *testing.T) {
 	const start = "2026-10-01T09:00:00.000000000Z"
 	const end = "2026-10-01T10:00:00.000000000Z"
 	const task = "3e73b23e-0000-0000-0000-000000000000"
@@ -288,23 +288,25 @@ func TestWaitingEntriesCount(t *testing.T) {
 	tests := []struct {
 		name    string
 		entries []statusEntry
-		want    int
+		want    SyncCountSummary
 	}{
-		{"no_entries", nil, 0},
-		{"stopped_no_task", []statusEntry{{id: "a", start: start, end: end}}, 1},
-		{"running_no_task", []statusEntry{{id: runningID, start: start}}, 1},
-		{"running_with_task", []statusEntry{{id: runningID, start: start, taskID: task}}, 1},
+		{"no_entries", nil, SyncCountSummary{}},
+		{"stopped_no_task", []statusEntry{{id: "a", start: start, end: end}}, SyncCountSummary{Waiting: 1}},
+		{"running_no_task", []statusEntry{{id: runningID, start: start}}, SyncCountSummary{Waiting: 1}},
+		{"running_with_task", []statusEntry{{id: runningID, start: start, taskID: task}}, SyncCountSummary{Waiting: 1}},
 		// Everything a sync needs is present, so it's pending rather than waiting
-		{"stopped_with_task", []statusEntry{{id: "a", start: start, end: end, taskID: task}}, 0},
-		{"tombstoned_stopped_no_task", []statusEntry{{id: "a", start: start, end: end, deletedAt: end}}, 0},
-		{"tombstoned_running", []statusEntry{{id: runningID, start: start, deletedAt: end}}, 0},
+		{"stopped_with_task", []statusEntry{{id: "a", start: start, end: end, taskID: task}}, SyncCountSummary{Pending: 1}},
+		{"tombstoned_stopped_no_task", []statusEntry{{id: "a", start: start, end: end, deletedAt: end}}, SyncCountSummary{}},
+		{"tombstoned_running", []statusEntry{{id: runningID, start: start, deletedAt: end}}, SyncCountSummary{}},
 		{"mixed", []statusEntry{
 			{id: "a", start: start, end: end},
 			{id: "b", start: start, end: end},
 			{id: "c", start: start, end: end, taskID: task},
 			{id: "d", start: start, end: end, deletedAt: end},
 			{id: runningID, start: end},
-		}, 3},
+			{id: "e", start: start, end: end, taskID: task, syncState: "blocked"},
+			{id: "f", start: start, end: end, taskID: task, syncState: "synced"},
+		}, SyncCountSummary{Pending: 1, Blocked: 1, Waiting: 3}},
 	}
 
 	for _, tc := range tests {
@@ -312,12 +314,12 @@ func TestWaitingEntriesCount(t *testing.T) {
 			st := openTestStore(t, filepath.Join(t.TempDir(), "test.db"))
 			insertStatusEntries(t, st, tc.entries)
 
-			got, err := st.WaitingEntriesCount(t.Context())
+			got, err := st.CountSummary(t.Context())
 			if err != nil {
-				t.Fatalf("WaitingEntriesCount() want nil error, got %v", err)
+				t.Fatalf("CountSummary() want nil error, got %v", err)
 			}
 			if got != tc.want {
-				t.Errorf("WaitingEntriesCount() want %d, got %d", tc.want, got)
+				t.Errorf("CountSummary() want %+v, got %+v", tc.want, got)
 			}
 		})
 	}

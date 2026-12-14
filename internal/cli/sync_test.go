@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -61,6 +62,31 @@ func checkErrorDocument(t *testing.T, stdout, stderr []byte, wantCode clierr.Err
 	}
 	if doc.Error.Code != string(wantCode) {
 		t.Errorf("error code want %q, got %q", wantCode, doc.Error.Code)
+	}
+}
+
+// checkBlockedCode fails the test unless the sync document has exactly one result, blocked with
+// the wanted code
+func checkBlockedCode(t *testing.T, stdout []byte, wantCode string) {
+	t.Helper()
+
+	var doc struct {
+		Results []struct {
+			State string `json:"state"`
+			Error *struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(stdout, &doc); err != nil {
+		t.Fatalf("unable to decode sync document %q: %v", stdout, err)
+	}
+	if len(doc.Results) != 1 {
+		t.Fatalf("got %d results, want 1: %s", len(doc.Results), stdout)
+	}
+	r := doc.Results[0]
+	if r.State != "blocked" || r.Error == nil || r.Error.Code != wantCode {
+		t.Errorf("result = %s, want blocked with code %q", stdout, wantCode)
 	}
 }
 
@@ -282,6 +308,7 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 		emptyQuery    = notionResponse{http.StatusOK, `{"object": "list", "results": [], "has_more": false, "next_cursor": null}`}
 		foundQuery    = notionResponse{http.StatusOK, `{"object": "list", "results": [{"object": "page", "id": "entry-page-1"}], "has_more": false, "next_cursor": null}`}
 		notFoundError = notionResponse{http.StatusNotFound, `{"object": "error", "status": 404, "code": "object_not_found", "message": "Could not find object."}`}
+		pageExists    = notionResponse{http.StatusOK, `{"object": "page", "id": "entry-page-1", "in_trash": false}`}
 	)
 
 	tests := []struct {
@@ -292,11 +319,17 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 		wantExit    int
 		wantCode    clierr.ErrorCode
 		wantPending int
+		// An update's 404 with the data source fine retrieves the entry's page, on the same path, to
+		// tell a row gone for good from a missing task (§6.1)
+		retrieve    *notionResponse
+		wantBlocked string // the blocked entry's code in the sync document, when the run carries on
 	}{
 		{name: "create_data_source_gone", query: emptyQuery, pagePath: pagesPath, recheck: notFoundError, wantExit: 3, wantCode: clierr.NotFound, wantPending: 1},
-		{name: "create_data_source_fine", query: emptyQuery, pagePath: pagesPath, recheck: dataSourceOK, wantExit: 0, wantPending: 0},
+		// A create's 404 can only be the task, as the row doesn't exist yet
+		{name: "create_data_source_fine", query: emptyQuery, pagePath: pagesPath, recheck: dataSourceOK, wantExit: 0, wantPending: 0, wantBlocked: "task_not_found"},
 		{name: "update_data_source_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: notFoundError, wantExit: 3, wantCode: clierr.NotFound, wantPending: 1},
-		{name: "update_data_source_fine", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: dataSourceOK, wantExit: 0, wantPending: 0},
+		{name: "update_row_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: dataSourceOK, wantExit: 0, wantPending: 0, retrieve: &notFoundError, wantBlocked: "row_missing"},
+		{name: "update_task_gone", query: foundQuery, pagePath: pagesPath + "/entry-page-1", recheck: dataSourceOK, wantExit: 0, wantPending: 0, retrieve: &pageExists, wantBlocked: "task_not_found"},
 	}
 
 	for _, tc := range tests {
@@ -304,10 +337,14 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 			dbPath := filepath.Join(t.TempDir(), "test.db")
 			seedAttachTask(t, dbPath)
 
+			pageResponses := []notionResponse{notFoundError}
+			if tc.retrieve != nil {
+				pageResponses = append(pageResponses, *tc.retrieve)
+			}
 			s, requested := fakeNotionSequence(t, map[string][]notionResponse{
 				entriesDataSourcePath: {dataSourceOK, tc.recheck},
 				entriesQueryPath:      {tc.query},
-				tc.pagePath:           {notFoundError},
+				tc.pagePath:           pageResponses,
 			})
 
 			steps := [][]string{
@@ -328,8 +365,14 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 			if tc.wantExit != 0 {
 				checkErrorDocument(t, stdout, stderr, tc.wantCode)
 			}
+			if tc.wantBlocked != "" {
+				checkBlockedCode(t, stdout, tc.wantBlocked)
+			}
 
 			want := []string{entriesDataSourcePath, entriesDataSourcePath, entriesQueryPath, tc.pagePath}
+			if tc.retrieve != nil {
+				want = append(want, tc.pagePath)
+			}
 			if got := requested(); !slices.Equal(got, want) {
 				t.Errorf("sync requested %v, want %v", got, want)
 			}
@@ -337,5 +380,94 @@ func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {
 				t.Errorf("pending after sync = %d, want %d", got, tc.wantPending)
 			}
 		})
+	}
+}
+
+// A 400 on an update could be a trashed row, so the entry's page is retrieved, on the same path,
+// without checking the data source again: trashed blocks the entry as row_missing, and otherwise
+// the 400 stands as bad_request (§6.1)
+func TestRun_Sync_UpdateRejected_RetrievesPage(t *testing.T) {
+	var (
+		dataSourceOK = entriesLinkedTo("tasks-ds")
+		foundQuery   = notionResponse{http.StatusOK, `{"object": "list", "results": [{"object": "page", "id": "entry-page-1"}], "has_more": false, "next_cursor": null}`}
+		archived     = notionResponse{http.StatusBadRequest, `{"object": "error", "status": 400, "code": "validation_error", "message": "Can't edit block that is archived. You must unarchive the block before editing."}`}
+		pageTrashed  = notionResponse{http.StatusOK, `{"object": "page", "id": "entry-page-1", "in_trash": true}`}
+		pageExists   = notionResponse{http.StatusOK, `{"object": "page", "id": "entry-page-1", "in_trash": false}`}
+		pagePath     = pagesPath + "/entry-page-1"
+	)
+
+	tests := []struct {
+		name        string
+		retrieve    notionResponse
+		wantBlocked string
+	}{
+		{name: "row_trashed", retrieve: pageTrashed, wantBlocked: "row_missing"},
+		{name: "row_not_trashed", retrieve: pageExists, wantBlocked: "bad_request"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "test.db")
+			seedAttachTask(t, dbPath)
+
+			s, requested := fakeNotionSequence(t, map[string][]notionResponse{
+				entriesDataSourcePath: {dataSourceOK},
+				entriesQueryPath:      {foundQuery},
+				pagePath:              {archived, tc.retrieve},
+			})
+
+			steps := [][]string{
+				{"start", "writing tests", "--task", attachTaskID, "--at", "2026-01-01T09:00:00Z"},
+				{"stop", "--at", "2026-01-01T10:00:00Z"},
+				{"start", "waiting for a task", "--at", "2026-01-01T11:00:00Z"},
+			}
+			for _, args := range steps {
+				code, _, stderr := runAgainstNotion(t, dbPath, s.URL, s.Client(), args...)
+				if code != 0 {
+					t.Fatalf("%s = %d, want 0 (stderr: %q)", args[0], code, stderr)
+				}
+			}
+
+			code, stdout, stderr := runAgainstNotion(t, dbPath, s.URL, s.Client(), "sync")
+			if code != 0 {
+				t.Fatalf("sync = %d, want 0 (stderr: %q)", code, stderr)
+			}
+			checkBlockedCode(t, stdout, tc.wantBlocked)
+			checkSyncSummary(t, stdout, 1, 0)
+
+			// The blocked row must not be retried or included in the next run's results.
+			code, stdout, stderr = runAgainstNotion(t, dbPath, s.URL, s.Client(), "sync")
+			if code != 0 {
+				t.Fatalf("second sync = %d, want 0 (stderr: %q)", code, stderr)
+			}
+			checkSyncSummary(t, stdout, 0, 1)
+
+			want := []string{entriesDataSourcePath, entriesQueryPath, pagePath, pagePath}
+			if got := requested(); !slices.Equal(got, want) {
+				t.Errorf("sync requested %v, want %v", got, want)
+			}
+			if got := runStatus(t).Counts.Pending; got != 0 {
+				t.Errorf("pending after sync = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func checkSyncSummary(t *testing.T, stdout []byte, wantBlocked, wantStillBlocked int) {
+	t.Helper()
+
+	var doc struct {
+		Results []json.RawMessage `json:"results"`
+		Summary map[string]int    `json:"summary"`
+	}
+	if err := json.Unmarshal(stdout, &doc); err != nil {
+		t.Fatalf("unable to decode sync document %q: %v", stdout, err)
+	}
+	if doc.Results == nil || len(doc.Results) != wantBlocked {
+		t.Errorf("results = %v, want an array of %d results", doc.Results, wantBlocked)
+	}
+	want := map[string]int{"synced": 0, "failed": 0, "blocked": wantBlocked, "waiting": 1, "still_blocked": wantStillBlocked}
+	if !maps.Equal(doc.Summary, want) {
+		t.Errorf("summary = %v, want %v", doc.Summary, want)
 	}
 }

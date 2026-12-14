@@ -18,7 +18,7 @@ import (
 func TestRun_LockFree_ReleasesLock(t *testing.T) {
 	st, lockPath := openSyncStore(t, true)
 
-	if err := Run(t.Context(), st, &fakeEntryManager{}, runClock(0), lockPath, testRetrySettings()); err != nil {
+	if _, err := Run(t.Context(), st, &fakeEntryManager{}, runClock(0), lockPath, testRetrySettings()); err != nil {
 		t.Fatalf("Run(%q) = %v, want nil", lockPath, err)
 	}
 
@@ -80,7 +80,7 @@ func TestRun_Errors(t *testing.T) {
 			path := tc.lockPath(t, defaultPath)
 			m := &fakeEntryManager{createdPageID: "page-1"}
 
-			err := Run(t.Context(), st, m, runClock(0), path, testRetrySettings())
+			_, err := Run(t.Context(), st, m, runClock(0), path, testRetrySettings())
 
 			checkCode(t, err, tc.wantCode)
 			if n := m.requests(); n != 0 {
@@ -97,7 +97,7 @@ func TestRun_CreatesPageForNewEntry(t *testing.T) {
 	entry := seedStoppedEntry(t, st, &description, testStart, testEnd)
 	m := &fakeEntryManager{createdPageID: "page-1"}
 
-	if err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings()); err != nil {
+	if _, err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings()); err != nil {
 		t.Fatalf("Run() = %v, want nil", err)
 	}
 
@@ -153,7 +153,7 @@ func TestRun_EntryPageTitle(t *testing.T) {
 			seedStoppedEntry(t, st, tc.description, testStart, testEnd)
 			m := &fakeEntryManager{createdPageID: "page-1"}
 
-			if err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings()); err != nil {
+			if _, err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings()); err != nil {
 				t.Fatalf("Run() = %v, want nil", err)
 			}
 			if len(m.creates) != 1 {
@@ -176,7 +176,7 @@ func TestRun_AdoptsPageFoundByLocalID(t *testing.T) {
 	entry := seedStoppedEntry(t, st, nil, testStart, testEnd)
 	m := &fakeEntryManager{foundPages: map[string]notion.Page{entry.ID: {ID: "page-existing"}}}
 
-	if err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings()); err != nil {
+	if _, err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings()); err != nil {
 		t.Fatalf("Run() = %v, want nil", err)
 	}
 
@@ -201,7 +201,7 @@ func TestRun_EntryWithPageID_UpdatesDirectly(t *testing.T) {
 
 	// First run records the page, then attaching the task again makes the entry pending
 	first := &fakeEntryManager{createdPageID: "page-1"}
-	if err := Run(t.Context(), st, first, runClock(0), lockPath, testRetrySettings()); err != nil {
+	if _, err := Run(t.Context(), st, first, runClock(0), lockPath, testRetrySettings()); err != nil {
 		t.Fatalf("first Run() = %v, want nil", err)
 	}
 	if _, err := st.AttachTaskToEntry(t.Context(), entry.ID, testTaskID, runClock(time.Minute).NowUTC()); err != nil {
@@ -211,7 +211,7 @@ func TestRun_EntryWithPageID_UpdatesDirectly(t *testing.T) {
 
 	// The lookup finds nothing, as it would for a row the user has trashed
 	m := &fakeEntryManager{createdPageID: "page-duplicate"}
-	if err := Run(t.Context(), st, m, runClock(2*time.Minute), lockPath, testRetrySettings()); err != nil {
+	if _, err := Run(t.Context(), st, m, runClock(2*time.Minute), lockPath, testRetrySettings()); err != nil {
 		t.Fatalf("second Run() = %v, want nil", err)
 	}
 
@@ -228,8 +228,9 @@ func TestRun_EntryWithPageID_UpdatesDirectly(t *testing.T) {
 	checkStored(t, st, entry.ID, "synced", "page-1")
 }
 
-// An entry edited while its create is in flight stays pending, and the next run finds the page
-// by Local ID rather than creating a second one (§6.2, §6.3). The edit goes through the store
+// An entry edited while its create is in flight stays pending and is left out of the run's
+// results, and the next run finds the page by Local ID rather than creating a second one
+// (§6.2, §6.3, §8). The edit goes through the store
 // during the request, so this also fails if a transaction is held across it (§4)
 func TestRun_EditedDuringSync_StaysPending(t *testing.T) {
 	st, lockPath := openSyncStore(t, true)
@@ -243,19 +244,29 @@ func TestRun_EditedDuringSync_StaysPending(t *testing.T) {
 			}
 		},
 	}
-	if err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings()); err != nil {
+	results, err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings())
+	if err != nil {
 		t.Fatalf("first Run() = %v, want nil", err)
 	}
 	checkStored(t, st, entry.ID, "pending", "")
+	// The outcome wasn't saved, so the run doesn't report it (§8)
+	if len(results) != 0 {
+		t.Errorf("first Run() results = %+v, want none", results)
+	}
 
 	next := &fakeEntryManager{foundPages: map[string]notion.Page{entry.ID: {ID: "page-1"}}}
-	if err := Run(t.Context(), st, next, runClock(time.Minute), lockPath, testRetrySettings()); err != nil {
+	results, err = Run(t.Context(), st, next, runClock(time.Minute), lockPath, testRetrySettings())
+	if err != nil {
 		t.Fatalf("second Run() = %v, want nil", err)
 	}
 	if len(next.creates) != 0 {
 		t.Errorf("CreateEntryPage called %d times on the next run, want 0", len(next.creates))
 	}
 	checkStored(t, st, entry.ID, "synced", "page-1")
+	// The next run reports the entry's real outcome
+	if len(results) != 1 || results[0].Entry.ID != entry.ID || results[0].Status != StatusSynced {
+		t.Errorf("second Run() results = %+v, want one synced result for %s", results, entry.ID)
+	}
 }
 
 // A Notion error on one entry records its outcome and the run carries on with the next (§6.3)
@@ -263,11 +274,12 @@ func TestRun_NotionErrorOnOneEntry(t *testing.T) {
 	tests := []struct {
 		name      string
 		err       error
-		wantState string
+		wantState Status
+		wantCode  ErrorCode
 	}{
-		{name: "bad_request", err: &clierr.Error{Code: clierr.Usage, Message: "rejected request by Notion"}, wantState: "blocked"},
-		{name: "not_found", err: &clierr.Error{Code: clierr.NotFound, Message: "object not found in Notion"}, wantState: "blocked"},
-		{name: "server_error", err: serverError, wantState: "failed"},
+		{name: "bad_request", err: &clierr.Error{Code: clierr.Usage, Message: "rejected request by Notion"}, wantState: StatusBlocked, wantCode: ErrorCodeBadRequest},
+		{name: "not_found", err: &clierr.Error{Code: clierr.NotFound, Message: "object not found in Notion"}, wantState: StatusBlocked, wantCode: ErrorCodeTaskNotFound},
+		{name: "server_error", err: serverError, wantState: StatusFailed, wantCode: ErrorCodeServerError},
 	}
 
 	for _, tc := range tests {
@@ -277,11 +289,22 @@ func TestRun_NotionErrorOnOneEntry(t *testing.T) {
 			good := seedStoppedEntry(t, st, nil, testStart.Add(2*time.Hour), testEnd.Add(2*time.Hour))
 			m := &fakeEntryManager{createdPageID: "page-good", createErr: map[string]error{bad.ID: tc.err}}
 
-			if err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings()); err != nil {
+			results, err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings())
+			if err != nil {
 				t.Fatalf("Run() = %v, want nil", err)
 			}
 
-			checkStored(t, st, bad.ID, tc.wantState, "")
+			checkStored(t, st, bad.ID, string(tc.wantState), "")
+			if len(results) != 2 {
+				t.Fatalf("Run() produced %d results, want 2", len(results))
+			}
+			failed, synced := results[0], results[1]
+			if failed.Entry.ID != bad.ID || failed.Status != tc.wantState || failed.SyncErrorCode == nil || *failed.SyncErrorCode != tc.wantCode {
+				t.Errorf("first result = %+v, want entry %s with state %s and code %s", failed, bad.ID, tc.wantState, tc.wantCode)
+			}
+			if synced.Entry.ID != good.ID || synced.Status != StatusSynced || synced.SyncError != nil || synced.SyncErrorCode != nil {
+				t.Errorf("second result = %+v, want synced entry %s without an error", synced, good.ID)
+			}
 			checkStored(t, st, good.ID, "synced", "page-good")
 		})
 	}
@@ -293,13 +316,13 @@ func TestRun_RetriesFailedEntry(t *testing.T) {
 	entry := seedStoppedEntry(t, st, nil, testStart, testEnd)
 
 	failing := &fakeEntryManager{createErr: map[string]error{entry.ID: serverError}}
-	if err := Run(t.Context(), st, failing, runClock(0), lockPath, testRetrySettings()); err != nil {
+	if _, err := Run(t.Context(), st, failing, runClock(0), lockPath, testRetrySettings()); err != nil {
 		t.Fatalf("first Run() = %v, want nil", err)
 	}
 	checkStored(t, st, entry.ID, "failed", "")
 
 	m := &fakeEntryManager{createdPageID: "page-1"}
-	if err := Run(t.Context(), st, m, runClock(time.Minute), lockPath, testRetrySettings()); err != nil {
+	if _, err := Run(t.Context(), st, m, runClock(time.Minute), lockPath, testRetrySettings()); err != nil {
 		t.Fatalf("second Run() = %v, want nil", err)
 	}
 
@@ -326,7 +349,7 @@ func TestRun_AbortsRun(t *testing.T) {
 			// Both entries fail, so the test doesn't depend on which one the run reaches first
 			m := &fakeEntryManager{createErr: map[string]error{first.ID: tc.err, second.ID: tc.err}}
 
-			err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings())
+			_, err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings())
 
 			checkCode(t, err, tc.wantCode)
 			if len(m.creates) != 1 {
@@ -384,7 +407,7 @@ func TestRun_RateLimited_Retries(t *testing.T) {
 			}
 			c := runClock(0)
 
-			if err := Run(t.Context(), st, m, c, lockPath, testRetrySettings()); err != nil {
+			if _, err := Run(t.Context(), st, m, c, lockPath, testRetrySettings()); err != nil {
 				t.Fatalf("Run() = %v, want nil", err)
 			}
 
@@ -436,7 +459,7 @@ func TestRun_RateLimited_Backoff(t *testing.T) {
 			settings := testRetrySettings()
 			settings.cap = tc.cap
 
-			if err := Run(t.Context(), st, m, c, lockPath, settings); err != nil {
+			if _, err := Run(t.Context(), st, m, c, lockPath, settings); err != nil {
 				t.Fatalf("Run() = %v, want nil", err)
 			}
 
@@ -528,7 +551,7 @@ func TestRun_ServerError_Retries(t *testing.T) {
 			}
 			c := runClock(0)
 
-			if err := Run(t.Context(), st, m, c, lockPath, testRetrySettings()); err != nil {
+			if _, err := Run(t.Context(), st, m, c, lockPath, testRetrySettings()); err != nil {
 				t.Fatalf("Run() = %v, want nil", err)
 			}
 
@@ -576,7 +599,7 @@ func TestRun_RateLimited_CancelledDuringWait(t *testing.T) {
 	c := runClock(0)
 	c.sleepErr = context.Canceled
 
-	err := Run(t.Context(), st, m, c, lockPath, testRetrySettings())
+	_, err := Run(t.Context(), st, m, c, lockPath, testRetrySettings())
 
 	checkCode(t, err, clierr.Cancelled)
 	if len(m.creates) != 1 {
@@ -685,7 +708,7 @@ func TestRun_NetworkFailures(t *testing.T) {
 			}
 			c := runClock(0)
 
-			err := Run(t.Context(), st, m, c, lockPath, testRetrySettings())
+			_, err := Run(t.Context(), st, m, c, lockPath, testRetrySettings())
 
 			if tc.wantCode == "" {
 				if err != nil {
@@ -745,18 +768,21 @@ func TestRun_CancelledDuringEntry(t *testing.T) {
 		wantCreates []int         // creates per entry
 		wantWaits   int
 		wantStates  []string // a synced entry holds page-1
+		wantResults []int    // entries returned with the cancel, each synced, in order
 	}{
 		{
 			name:        "create_succeeds",
 			cancelOn:    0,
 			wantCreates: []int{1, 0, 0},
 			wantStates:  []string{"synced", "pending", "pending"},
+			wantResults: []int{0},
 		},
 		{
 			name:        "create_succeeds_after_a_synced_entry",
 			cancelOn:    1,
 			wantCreates: []int{1, 1, 0},
 			wantStates:  []string{"synced", "synced", "pending"},
+			wantResults: []int{0, 1},
 		},
 		{
 			// Every entry is synced, but the run still reports the cancel rather than success
@@ -764,6 +790,7 @@ func TestRun_CancelledDuringEntry(t *testing.T) {
 			cancelOn:    2,
 			wantCreates: []int{1, 1, 1},
 			wantStates:  []string{"synced", "synced", "synced"},
+			wantResults: []int{0, 1, 2},
 		},
 		{
 			name:        "create_rate_limited",
@@ -772,6 +799,7 @@ func TestRun_CancelledDuringEntry(t *testing.T) {
 			wantCreates: []int{1, 0, 0},
 			wantWaits:   1,
 			wantStates:  []string{"pending", "pending", "pending"},
+			wantResults: []int{},
 		},
 		{
 			name:        "create_server_error",
@@ -780,6 +808,7 @@ func TestRun_CancelledDuringEntry(t *testing.T) {
 			wantCreates: []int{1, 0, 0},
 			wantWaits:   1,
 			wantStates:  []string{"pending", "pending", "pending"},
+			wantResults: []int{},
 		},
 	}
 
@@ -806,11 +835,23 @@ func TestRun_CancelledDuringEntry(t *testing.T) {
 			}
 			c := runClock(0)
 
-			err := Run(ctx, st, m, c, lockPath, testRetrySettings())
+			results, err := Run(ctx, st, m, c, lockPath, testRetrySettings())
 
 			checkCode(t, err, clierr.Cancelled)
 			if !errors.Is(err, context.Canceled) {
 				t.Errorf("Run() = %v, want it to wrap context.Canceled", err)
+			}
+
+			// entries synced before the cancel are still reported
+			if len(results) != len(tc.wantResults) {
+				t.Errorf("Run() returned %d results, want %d: %+v", len(results), len(tc.wantResults), results)
+			} else {
+				for i, idx := range tc.wantResults {
+					if results[i].Entry.ID != entries[idx] || results[i].Status != StatusSynced {
+						t.Errorf("result %d = {Entry.ID: %s, Status: %s}, want {Entry.ID: %s, Status: %s}",
+							i, results[i].Entry.ID, results[i].Status, entries[idx], StatusSynced)
+					}
+				}
 			}
 
 			var creates []string
@@ -886,7 +927,7 @@ func TestRun_DataSourceCheck_Retries(t *testing.T) {
 			m := &fakeEntryManager{dataSourceErr: tc.firstErr, recheckErr: tc.laterErr, createdPageID: "page-1"}
 			c := runClock(0)
 
-			err := Run(t.Context(), st, m, c, lockPath, testRetrySettings())
+			_, err := Run(t.Context(), st, m, c, lockPath, testRetrySettings())
 
 			if len(m.dataSources) != tc.wantChecks {
 				t.Errorf("GetDataSource called %d times, want %d", len(m.dataSources), tc.wantChecks)
@@ -963,7 +1004,7 @@ func TestRun_DataSourceCheck_Cancelled(t *testing.T) {
 			c := runClock(0)
 			c.sleepErr = tc.sleepErr
 
-			err := Run(t.Context(), st, m, c, lockPath, testRetrySettings())
+			_, err := Run(t.Context(), st, m, c, lockPath, testRetrySettings())
 
 			checkCode(t, err, clierr.Cancelled)
 			if !errors.Is(err, context.Canceled) {
@@ -1007,7 +1048,7 @@ func TestRun_DataSourceCheck(t *testing.T) {
 			entry := seedStoppedEntry(t, st, nil, testStart, testEnd)
 			m := &fakeEntryManager{dataSourceErr: tc.err, dataSourceInTrash: tc.inTrash, createdPageID: "page-1"}
 
-			err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings())
+			_, err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings())
 
 			if len(m.dataSources) != 1 || m.dataSources[0] != testEntriesDataSourceID {
 				t.Errorf("GetDataSource IDs = %v, want [%s]", m.dataSources, testEntriesDataSourceID)
@@ -1044,7 +1085,7 @@ func TestRun_NothingPending_NoRequests(t *testing.T) {
 	}
 	m := &fakeEntryManager{}
 
-	if err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings()); err != nil {
+	if _, err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings()); err != nil {
 		t.Fatalf("Run() = %v, want nil", err)
 	}
 	if n := m.requests(); n != 0 {
@@ -1071,7 +1112,7 @@ func TestRun_DataSourceUnusableDuringRun(t *testing.T) {
 			second := seedStoppedEntry(t, st, nil, testStart.Add(2*time.Hour), testEnd.Add(2*time.Hour))
 			m := &fakeEntryManager{findErr: map[string]error{first.ID: tc.err, second.ID: tc.err}}
 
-			err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings())
+			_, err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings())
 
 			checkCode(t, err, tc.wantCode)
 			if len(m.finds) != 1 {
@@ -1141,7 +1182,7 @@ func TestRun_PageNotFound_RechecksDataSource(t *testing.T) {
 				m.createErr = map[string]error{first.ID: pageNotFound}
 			}
 
-			err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings())
+			_, err := Run(t.Context(), st, m, runClock(0), lockPath, testRetrySettings())
 
 			attempts := max(tc.wantAttempts, 1)
 			// Once at the start of the run, and once after each 404

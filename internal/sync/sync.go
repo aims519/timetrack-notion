@@ -13,7 +13,7 @@ import (
 )
 
 // syncPendingEntry updates Notion with the details of a pending entry
-func syncPendingEntry(ctx context.Context, entriesDataSourceID string, e store.Entry, m notionEntryManager, clock clock) (syncResult, error) {
+func syncPendingEntry(ctx context.Context, entriesDataSourceID string, e store.Entry, m notionEntryManager, clock clock) (Result, error) {
 	// default title to description, else task name
 	var title string
 	var description string
@@ -29,7 +29,7 @@ func syncPendingEntry(ctx context.Context, entriesDataSourceID string, e store.E
 	if entryPageID == nil {
 		entryPage, found, err := m.FindEntryPage(ctx, entriesDataSourceID, "Local ID", e.ID)
 		if err != nil {
-			return syncResult{}, err
+			return Result{}, err
 		}
 		if found {
 			entryPageID = &entryPage.ID
@@ -39,7 +39,7 @@ func syncPendingEntry(ctx context.Context, entriesDataSourceID string, e store.E
 	// entries marked as deleted with no Notion page succeed
 	if entryPageID == nil && e.DeletedAt != nil {
 		syncedAt := clock.NowUTC()
-		return syncResultSuccess(entryPageID, syncedAt), nil
+		return syncResultSuccess(e, entryPageID, syncedAt), nil
 	}
 
 	var err error
@@ -51,89 +51,138 @@ func syncPendingEntry(ctx context.Context, entriesDataSourceID string, e store.E
 		entryPageID, err = createPage(ctx, m, entriesDataSourceID, title, description, e)
 	}
 	if err != nil {
-		return syncResult{}, err
+		return Result{}, err
 	}
 
 	// success case
 	syncedAt := clock.NowUTC()
-	return syncResultSuccess(entryPageID, syncedAt), nil
+	return syncResultSuccess(e, entryPageID, syncedAt), nil
 }
 
-// handleSyncError maps an error encountered during a sync operation to Notion to a syncResult,
+// handleSyncError maps an error encountered during a sync operation to Notion to a Result,
 // which should then be used to update the entry in the database accordingly
-func handleSyncError(err error) (syncResult, error) {
+func handleSyncError(e store.Entry, err error) (Result, error) {
 	var tooManyReq *notion.TooManyRequestsError
 	if errors.As(err, &tooManyReq) {
 		// if this error gets here it must have failed its max retry attempts
 		// recorded as a failure to try again next run
-		return syncResultFailed(tooManyReq.Error()), nil
+		return syncResultFailed(e, ErrorCodeRateLimited, tooManyReq.Error()), nil
 	}
 
 	if errors.Is(err, context.Canceled) {
-		return syncResult{}, &clierr.Error{Code: clierr.Cancelled, Message: "sync run was cancelled", Cause: err}
+		return Result{}, &clierr.Error{Code: clierr.Cancelled, Message: "sync run was cancelled", Cause: err}
 	}
 
 	if errors.Is(err, notion.ErrDataSourceUnusable) {
-		return syncResult{}, err
+		return Result{}, err
 	}
 
 	var cliErr *clierr.Error
 	if errors.As(err, &cliErr) {
+		if errors.Is(err, errEntryPageMissing) {
+			return syncResultBlocked(e, ErrorCodeRowMissing, cliErr.Message), nil
+		}
+
+		if errors.Is(err, errTaskNotFound) {
+			return syncResultBlocked(e, ErrorCodeTaskNotFound, cliErr.Message), nil
+		}
+
 		switch cliErr.Code {
 		case clierr.AccessDenied:
-			return syncResult{}, &clierr.Error{Code: clierr.AccessDenied, Message: "notion access denied, token invalid"}
+			return Result{}, &clierr.Error{Code: clierr.AccessDenied, Message: "notion access denied, token invalid"}
 		case clierr.Usage:
-			return syncResultBlocked(cliErr.Message), nil
+			return syncResultBlocked(e, ErrorCodeBadRequest, cliErr.Message), nil
 		case clierr.NotFound:
-			return syncResultBlocked(cliErr.Message), nil
+			return syncResultBlocked(e, ErrorCodeTaskNotFound, cliErr.Message), nil
 		case clierr.Offline:
-			return syncResult{}, &clierr.Error{Code: clierr.Offline, Message: "notion unresponsive"}
+			return Result{}, &clierr.Error{Code: clierr.Offline, Message: "notion unresponsive"}
 		default:
-			return syncResultFailed(cliErr.Error()), nil
+			return syncResultFailed(e, ErrorCodeServerError, cliErr.Message), nil
 		}
 	}
 
-	return syncResultFailed(err.Error()), nil
+	return syncResultFailed(e, ErrorCodeServerError, err.Error()), nil
 }
 
-// syncResult represents the result of syncing a single local time entry
-type syncResult struct {
-	EntryPageID *string
-	Status      string
-	SyncedAt    *time.Time
-	SyncError   *string
+// Status acts as an enum for all possible entry statuses
+type Status string
+
+const (
+	// StatusBlocked indicates a local entry cannot be synced to Notion due to a permanent error that needs to be addressed, e.g. task_not_found, row_missing, bad_request
+	StatusBlocked Status = "blocked"
+
+	// StatusFailed indicates that the sync operation for an entry failed due to a temporary Notion error that will be retried next run
+	StatusFailed Status = "failed"
+
+	// StatusSynced indicates that a local entry was successfully synced to Notion
+	StatusSynced Status = "synced"
+)
+
+// Result represents the result of syncing a single local time entry
+type Result struct {
+	EntryPageID   *string
+	Entry         store.Entry
+	Status        Status
+	SyncedAt      *time.Time
+	SyncError     *string
+	SyncErrorCode *ErrorCode
 }
 
-// syncResultSuccess constructs a syncResult with status of 'synced', with appropriate
+// ErrorCode acts as an enum for possible sync errors
+type ErrorCode string
+
+const (
+	// ErrorCodeRateLimited indicates that Notion has rejected a request with a 429 result that persists after retries
+	ErrorCodeRateLimited ErrorCode = "rate_limited"
+
+	// ErrorCodeServerError indicates that Notion has returned a 5xx error code
+	ErrorCodeServerError ErrorCode = "server_error"
+
+	// ErrorCodeTaskNotFound indicates that the Notion task the local entry is attached to can no longer be found in Notion
+	ErrorCodeTaskNotFound ErrorCode = "task_not_found"
+
+	// ErrorCodeRowMissing indicates that a previously created Notion time entry row has been trashed or deleted
+	ErrorCodeRowMissing ErrorCode = "row_missing"
+
+	// ErrorCodeBadRequest indicates that Notion has rejected a request as invalid
+	ErrorCodeBadRequest ErrorCode = "bad_request"
+)
+
+// syncResultSuccess constructs a Result with status of 'synced', with appropriate
 // properties set
-func syncResultSuccess(entryPageID *string, syncedAt time.Time) syncResult {
-	return syncResult{
+func syncResultSuccess(entry store.Entry, entryPageID *string, syncedAt time.Time) Result {
+	return Result{
+		Entry:       entry,
 		EntryPageID: entryPageID,
-		Status:      "synced",
+		Status:      StatusSynced,
 		SyncedAt:    &syncedAt,
 		SyncError:   nil,
 	}
 }
 
-// syncResultFailed constructs a syncResult with a status of 'failed', with appropriate
+// syncResultFailed constructs a Result with a status of 'failed', with appropriate
 // properties set
-func syncResultFailed(syncError string) syncResult {
-	return syncResult{
-		EntryPageID: nil,
-		Status:      "failed",
-		SyncedAt:    nil,
-		SyncError:   &syncError,
+func syncResultFailed(entry store.Entry, code ErrorCode, errorMsg string) Result {
+	return Result{
+		Entry:         entry,
+		EntryPageID:   nil,
+		Status:        StatusFailed,
+		SyncedAt:      nil,
+		SyncError:     &errorMsg,
+		SyncErrorCode: &code,
 	}
 }
 
-// syncResultFailed constructs a syncResult with a status of 'blocked', with appropriate
+// syncResultBlocked constructs a Result with a status of 'blocked', with appropriate
 // properties set
-func syncResultBlocked(syncError string) syncResult {
-	return syncResult{
-		EntryPageID: nil,
-		Status:      "blocked",
-		SyncedAt:    nil,
-		SyncError:   &syncError,
+func syncResultBlocked(entry store.Entry, code ErrorCode, errorMsg string) Result {
+	return Result{
+		Entry:         entry,
+		EntryPageID:   nil,
+		Status:        StatusBlocked,
+		SyncedAt:      nil,
+		SyncError:     &errorMsg,
+		SyncErrorCode: &code,
 	}
 }
 
@@ -175,6 +224,12 @@ func createPage(ctx context.Context, m notionEntryManager, entriesDataSourceID s
 	return &createdPage.ID, nil
 }
 
+// errEntryPageMissing is returned in the specific case when an entry's corresponding Notion page is not found
+var errEntryPageMissing = errors.New("entry page not found")
+
+// errTaskNotFound is returned in the specific case when an entry's task relation is not found
+var errTaskNotFound = errors.New("related task could not be found")
+
 // updatePage updates an entry's existing Notion page. A 404 could mean the data source is gone
 // or the entry's own page was deleted, so the data source is checked again: if the check
 // fails, that error is returned instead of the 404
@@ -185,6 +240,33 @@ func updatePage(ctx context.Context, m notionEntryManager, entriesDataSourceID s
 	if errors.As(err, &cliErr) && cliErr.Code == clierr.NotFound {
 		if err := checkDataSource(ctx, m, entriesDataSourceID); err != nil {
 			return err
+		}
+
+		var entryPageErr *clierr.Error
+		_, pageErr := m.EntryPage(ctx, entryPageID, entriesDataSourceID)
+		if errors.As(pageErr, &entryPageErr) && entryPageErr.Code == clierr.NotFound {
+			// entry page not found => row_missing
+			return &clierr.Error{Code: clierr.NotFound, Message: "entry page deleted in Notion", Cause: errEntryPageMissing}
+		}
+		if pageErr != nil {
+			return pageErr
+		}
+		// entry page must exist => task_not_found is the only possible reason
+		return &clierr.Error{Code: clierr.NotFound, Message: "task not found in Notion", Cause: errTaskNotFound}
+	}
+
+	if errors.As(err, &cliErr) && cliErr.Code == clierr.Usage {
+		page, pageErr := m.EntryPage(ctx, entryPageID, entriesDataSourceID)
+		var entryPageErr *clierr.Error
+		if errors.As(pageErr, &entryPageErr) && entryPageErr.Code == clierr.NotFound {
+			// entry page not found => row_missing
+			return &clierr.Error{Code: clierr.NotFound, Message: "entry page deleted in Notion", Cause: errEntryPageMissing}
+		}
+		if pageErr != nil {
+			return pageErr
+		}
+		if page.InTrash {
+			return &clierr.Error{Code: clierr.NotFound, Message: "entry page trashed in Notion", Cause: errEntryPageMissing}
 		}
 	}
 

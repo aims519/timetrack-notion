@@ -4,8 +4,10 @@ import (
 	"context"
 	"time"
 
+	"github.com/aims519/timetrack-notion/internal/clierr"
 	"github.com/aims519/timetrack-notion/internal/output"
 	"github.com/aims519/timetrack-notion/internal/store"
+	"github.com/aims519/timetrack-notion/internal/sync"
 	"github.com/aims519/timetrack-notion/internal/taskcache"
 	"github.com/aims519/timetrack-notion/internal/timeparse"
 )
@@ -165,4 +167,57 @@ func buildShortIDMap(ctx context.Context, s *store.Store) (map[string]string, er
 	}
 
 	return taskcache.ShortIDs(allTaskIDs)
+}
+
+// mapSyncResults maps a slice of sync.Result items to a slice of output.SyncResult items
+// for output reporting
+func mapSyncResults(results []sync.Result) ([]output.SyncResult, error) {
+	mapped := []output.SyncResult{}
+	for _, r := range results {
+		out, err := mapSyncResult(r)
+		if err != nil {
+			return nil, err
+		}
+		mapped = append(mapped, out)
+	}
+
+	return mapped, nil
+}
+
+// mapSyncResult maps a result from the sync package into an
+// output.SyncResult
+func mapSyncResult(r sync.Result) (output.SyncResult, error) {
+	var code sync.ErrorCode
+	var msg string
+	if r.SyncErrorCode != nil {
+		code = *r.SyncErrorCode
+	}
+
+	if r.SyncError != nil {
+		msg = *r.SyncError
+	}
+
+	switch r.Status {
+	case sync.StatusFailed:
+		return output.NewFailedResult(r.Entry.ID, formatEntryLabel(r.Entry), output.SyncErrorCode(code), msg), nil
+	case sync.StatusBlocked:
+		return output.NewBlockedResult(r.Entry.ID, formatEntryLabel(r.Entry), output.SyncErrorCode(code), msg), nil
+	case sync.StatusSynced:
+		return output.NewSyncedResult(r.Entry.ID, formatEntryLabel(r.Entry), elapsedMinutes(r.Entry.StartUTC, r.Entry.EndUTC)), nil
+	default:
+		return output.SyncResult{}, &clierr.Error{Code: clierr.Internal, Message: "unknown sync result status can't be mapped", Details: map[string]any{"sync_status": r.Status}}
+	}
+}
+
+func formatEntryLabel(e store.Entry) string {
+	var label string
+	if e.Description != nil {
+		label = *e.Description
+	} else if e.TaskName != nil {
+		label = *e.TaskName
+	} else {
+		label = "(no description)"
+	}
+
+	return label
 }

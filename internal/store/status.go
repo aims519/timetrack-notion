@@ -9,7 +9,8 @@ import (
 	"github.com/aims519/timetrack-notion/internal/clierr"
 )
 
-type CountSummary struct {
+// SyncCountSummary holds counters for the number of entries pending, blocked, or in a waiting state
+type SyncCountSummary struct {
 	Pending int
 	Blocked int
 	Waiting int
@@ -19,7 +20,7 @@ type Status struct {
 	Running      *Entry
 	Connected    bool
 	TodayEntries []Entry
-	CountSummary CountSummary
+	CountSummary SyncCountSummary
 }
 
 // ReadStatus queries the database for running tasks, tasks started today, a summary of sync counts,
@@ -166,7 +167,7 @@ func entriesStartedToday(ctx context.Context, tx *sql.Tx, start, end time.Time, 
 //   - pending: everything needed for sync is present, but hasn't yet been synced
 //   - blocked: a sync was attempted but failed permanently (something needs fixing)
 //   - waiting: can't be synced because of missing information, e.g. task not attached
-func countSummary(ctx context.Context, tx *sql.Tx, dbPath string) (CountSummary, error) {
+func countSummary(ctx context.Context, tx *sql.Tx, dbPath string) (SyncCountSummary, error) {
 	var pendingCount, blockedCount, waitingCount int
 	err := tx.QueryRowContext(ctx, `
 	SELECT
@@ -183,23 +184,19 @@ func countSummary(ctx context.Context, tx *sql.Tx, dbPath string) (CountSummary,
 	`).Scan(&pendingCount, &blockedCount, &waitingCount)
 
 	if err != nil {
-		return CountSummary{}, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries", Cause: err, Details: map[string]any{"path": dbPath}}
+		return SyncCountSummary{}, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries", Cause: err, Details: map[string]any{"path": dbPath}}
 	}
 
-	return CountSummary{Pending: pendingCount, Waiting: waitingCount, Blocked: blockedCount}, nil
+	return SyncCountSummary{Pending: pendingCount, Waiting: waitingCount, Blocked: blockedCount}, nil
 }
 
-func (s *Store) WaitingEntriesCount(ctx context.Context) (int, error) {
+// CountSummary is an exported version of countSummary, to be used in other packages
+func (s *Store) CountSummary(ctx context.Context) (SyncCountSummary, error) {
 	tx, err := s.connectionPool.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return 0, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "can't begin transaction", Cause: err, Details: map[string]any{"path": s.dbPath}}
+		return SyncCountSummary{}, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "can't begin transaction", Cause: err, Details: map[string]any{"path": s.dbPath}}
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	summary, err := countSummary(ctx, tx, s.dbPath)
-	if err != nil {
-		return 0, err
-	}
-
-	return summary.Waiting, nil
+	return countSummary(ctx, tx, s.dbPath)
 }

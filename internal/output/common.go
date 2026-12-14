@@ -20,12 +20,20 @@ func formatEntryLabel(e Entry) string {
 	return label
 }
 
+// formatEntryShortID returns the first 7 characters of
+// the provided entry's ID
 func formatEntryShortID(e Entry) string {
+	return formatShortID(e.ID)
+}
+
+// formatShortID returns the first 7 characters of
+// the provided ID
+func formatShortID(id string) string {
 	var shortID string
-	if len(e.ID) >= 7 {
-		shortID = e.ID[:7]
+	if len(id) >= 7 {
+		shortID = id[:7]
 	} else {
-		shortID = e.ID
+		shortID = id
 	}
 
 	return shortID

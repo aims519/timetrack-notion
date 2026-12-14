@@ -9,6 +9,7 @@ import (
 	"github.com/aims519/timetrack-notion/internal/clierr"
 )
 
+// SyncCountSummary holds counters for the number of entries pending, blocked, or in a waiting state
 type SyncCountSummary struct {
 	Pending int
 	Blocked int

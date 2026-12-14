@@ -104,12 +104,18 @@ func handleSyncError(e store.Entry, err error) (Result, error) {
 	return syncResultFailed(e, ErrorCodeServerError, err.Error()), nil
 }
 
+// Status acts as an enum for all possible entry statuses
 type Status string
 
 const (
+	// StatusBlocked indicates a local entry cannot be synced to Notion due to a permanent error that needs to be addressed, e.g. task_not_found, row_missing, bad_request
 	StatusBlocked Status = "blocked"
-	StatusFailed  Status = "failed"
-	StatusSynced  Status = "synced"
+
+	// StatusFailed indicates that the sync operation for an entry failed due to a temporary Notion error that will be retried next run
+	StatusFailed Status = "failed"
+
+	// StatusSynced indicates that a local entry was successfully synced to Notion
+	StatusSynced Status = "synced"
 )
 
 // Result represents the result of syncing a single local time entry
@@ -122,14 +128,24 @@ type Result struct {
 	SyncErrorCode *ErrorCode
 }
 
+// ErrorCode acts as an enum for possible sync errors
 type ErrorCode string
 
 const (
-	ErrorCodeRateLimited  ErrorCode = "rate_limited"
-	ErrorCodeServerError  ErrorCode = "server_error"
+	// ErrorCodeRateLimited indicates that Notion has rejected a request with a 429 result that persists after retries
+	ErrorCodeRateLimited ErrorCode = "rate_limited"
+
+	// ErrorCodeServerError indicates that Notion has returned a 5xx error code
+	ErrorCodeServerError ErrorCode = "server_error"
+
+	// ErrorCodeTaskNotFound indicates that the Notion task the local entry is attached to can no longer be found in Notion
 	ErrorCodeTaskNotFound ErrorCode = "task_not_found"
-	ErrorCodeRowMissing   ErrorCode = "row_missing"
-	ErrorCodeBadRequest   ErrorCode = "bad_request"
+
+	// ErrorCodeRowMissing indicates that a previously created Notion time entry row has been trashed or deleted
+	ErrorCodeRowMissing ErrorCode = "row_missing"
+
+	// ErrorCodeBadRequest indicates that Notion has rejected a request as invalid
+	ErrorCodeBadRequest ErrorCode = "bad_request"
 )
 
 // syncResultSuccess constructs a Result with status of 'synced', with appropriate

@@ -39,14 +39,17 @@ type SyncResult struct {
 	ElapsedMinutes *int             `json:"-"`
 }
 
+// NewSyncedResult returns a SyncResult with a 'synced' state using the provided entry, label and elapsed time details
 func NewSyncedResult(entryID, label string, elapsedMinutes *int) SyncResult {
 	return SyncResult{EntryID: entryID, State: SyncResultSynced, Error: nil, Label: label, ElapsedMinutes: elapsedMinutes}
 }
 
+// NewFailedResult returns a SyncResult with a 'failed' state using the provided entry, label, error code and message
 func NewFailedResult(entryID, label string, errorCode SyncErrorCode, errorMessage string) SyncResult {
 	return SyncResult{EntryID: entryID, State: SyncResultFailed, Error: &SyncResultError{Code: errorCode, Message: errorMessage}, Label: label}
 }
 
+// NewBlockedResult returns a SyncResult with a 'blocked' state using the provided entry, label, error code and message
 func NewBlockedResult(entryID, label string, errorCode SyncErrorCode, errorMessage string) SyncResult {
 	return SyncResult{EntryID: entryID, State: SyncResultBlocked, Error: &SyncResultError{Code: errorCode, Message: errorMessage}, Label: label}
 }
@@ -67,6 +70,7 @@ type SyncDoc struct {
 	BaseWarnings
 }
 
+// NewSyncDoc constructs a SyncDoc with summary counts based on the SyncResults passed
 func NewSyncDoc(r []SyncResult, waitingCount int, totalBlockedCount int, w []Warning) SyncDoc {
 	// calculate summary values
 	var synced, failed, blocked int
@@ -88,6 +92,7 @@ func NewSyncDoc(r []SyncResult, waitingCount int, totalBlockedCount int, w []War
 	return SyncDoc{BaseSchema: BaseSchema{SchemaVersion}, Results: ensureNotNil(r), Summary: summary, Warnings: ensureNotNil(w)}
 }
 
+// WriteTable writes the table output for the SyncDoc using tabbed formatting
 func (s SyncDoc) WriteTable(w io.Writer, loc *time.Location) error {
 	tabW := tabwriter.NewWriter(w, 0, 0, 3, ' ', tabwriter.TabIndent)
 

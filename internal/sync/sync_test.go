@@ -206,8 +206,8 @@ func TestTrashPage_NotFound_RechecksDataSource(t *testing.T) {
 // A 404 on an update could be the data source, the entry's own page or its task. Once the data
 // source check passes, the page is retrieved: a 404 means the row is gone for good (row_missing),
 // a success means the 404 was the task (task_not_found). A 400 could be a trashed row, so the
-// page is retrieved without a data source check: trashed is row_missing, otherwise the 400
-// stands (bad_request). Any other retrieve error is returned as it is, so a 5xx or an offline
+// page is retrieved without a data source check: trashed or a 404 is row_missing, otherwise the
+// 400 stands (bad_request). Any other retrieve error is returned as it is, so a 5xx or an offline
 // retrieve is retried or stops the run rather than blocking (§6.1). A task in Notion's trash
 // isn't an error: Notion accepts the update and keeps the relation, so only a task deleted for
 // good is task_not_found (§6.3, question 29)
@@ -241,6 +241,8 @@ func TestUpdatePage_Errors(t *testing.T) {
 
 		// 400 on update: no data source check
 		{name: "rejected_trashed", updateErr: pageRejected, inTrash: true, wantChecks: 0, wantRetrieves: 1, wantCode: clierr.NotFound, wantMessage: "entry page trashed in Notion", wantRowMissing: true},
+		// The row was trashed when updated, then deleted for good before the retrieve
+		{name: "rejected_row_gone", updateErr: pageRejected, retrieveErr: pageNotFound, wantChecks: 0, wantRetrieves: 1, wantCode: clierr.NotFound, wantMessage: "entry page deleted in Notion", wantRowMissing: true},
 		{name: "rejected_not_trashed", updateErr: pageRejected, wantChecks: 0, wantRetrieves: 1, wantCode: clierr.Usage, wantMessage: "rejected request by Notion"},
 		{name: "rejected_retrieve_server_error", updateErr: pageRejected, retrieveErr: serverError, wantChecks: 0, wantRetrieves: 1, wantCode: clierr.Internal},
 		{name: "rejected_retrieve_offline", updateErr: pageRejected, retrieveErr: networkFailure, wantChecks: 0, wantRetrieves: 1, wantCode: clierr.Offline},

@@ -257,6 +257,11 @@ func updatePage(ctx context.Context, m notionEntryManager, entriesDataSourceID s
 
 	if errors.As(err, &cliErr) && cliErr.Code == clierr.Usage {
 		page, pageErr := m.EntryPage(ctx, entryPageID, entriesDataSourceID)
+		var entryPageErr *clierr.Error
+		if errors.As(pageErr, &entryPageErr) && entryPageErr.Code == clierr.NotFound {
+			// entry page not found => row_missing
+			return &clierr.Error{Code: clierr.NotFound, Message: "entry page deleted in Notion", Cause: errEntryPageMissing}
+		}
 		if pageErr != nil {
 			return pageErr
 		}

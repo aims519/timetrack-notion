@@ -225,6 +225,8 @@ func updateEntryWithTask(ctx context.Context, tx *sql.Tx, taskPageID, contextID,
 		UPDATE entries
 		SET task_page_id = ?1,
 		sync_state = 'pending',
+		sync_error = NULL,
+		sync_error_code = NULL,
 		updated_at = ?4
 		WHERE entries.id = ?2
 		AND entries.context_id = ?3

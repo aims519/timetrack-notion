@@ -2,12 +2,14 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/aims519/timetrack-notion/internal/clierr"
 	"github.com/gofrs/flock"
@@ -332,6 +334,176 @@ func TestRun_Sync_NotionUnreachable_ReturnsCounts(t *testing.T) {
 		t.Fatalf("sync = %d, want 6 (stderr: %q)", code, stderr)
 	}
 	checkErrorDocument(t, stdout, stderr, clierr.Offline)
+	checkOfflineCounts(t, stderr, 0, 1)
+}
+
+// Errors that could clear up are retried within the run, waiting in between: for as long as Notion
+// asks after a 429, or a backoff after a 5xx. An entry that uses up its 5 attempts is failed, the
+// run carries on to the next entry and exits 1, and the next plain sync tries it again (§6.3, §8)
+func TestRun_Sync_RetriesTemporaryErrors(t *testing.T) {
+	var (
+		emptyQuery  = notionResponse{http.StatusOK, `{"object": "list", "results": [], "has_more": false, "next_cursor": null}`}
+		rateLimited = notionResponse{http.StatusTooManyRequests, `{"object": "error", "status": 429, "code": "rate_limited", "message": "You have been rate limited."}`}
+		serverError = notionResponse{http.StatusServiceUnavailable, `{"object": "error", "status": 503, "code": "service_unavailable", "message": "Notion is unavailable."}`}
+	)
+
+	tests := []struct {
+		name        string
+		response    notionResponse
+		times       int // how often the first entry's create gets it before creates succeed
+		wantExit    int
+		wantResults []string
+		wantSleeps  int
+		// The wait Notion asked for, zero when the wait is a backoff, which is random
+		wantSleep       time.Duration
+		wantNextResults []string // the next plain sync's
+	}{
+		{name: "rate_limited_recovers", response: rateLimited, times: 1, wantExit: 0, wantResults: []string{"synced", "synced"}, wantSleeps: 1, wantSleep: retryAfter},
+		{name: "rate_limited_fails", response: rateLimited, times: 5, wantExit: 1, wantResults: []string{"failed rate_limited", "synced"}, wantSleeps: 4, wantSleep: retryAfter, wantNextResults: []string{"synced"}},
+		{name: "server_error_recovers", response: serverError, times: 1, wantExit: 0, wantResults: []string{"synced", "synced"}, wantSleeps: 1},
+		{name: "server_error_fails", response: serverError, times: 5, wantExit: 1, wantResults: []string{"failed server_error", "synced"}, wantSleeps: 4, wantNextResults: []string{"synced"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "test.db")
+			seedAttachTask(t, dbPath)
+
+			s, _ := fakeNotionSequence(t, map[string][]notionResponse{
+				entriesDataSourcePath: {entriesLinkedTo("tasks-ds")},
+				entriesQueryPath:      {emptyQuery},
+				pagesPath:             append(slices.Repeat([]notionResponse{tc.response}, tc.times), pageCreated("entry-page-1"), pageCreated("entry-page-2")),
+			})
+			seedStoppedEntries(t, dbPath, s.URL, s.Client(), 2)
+
+			clock := &instantClock{}
+			code, stdout, stderr := runWithClock(t, clock, dbPath, s.URL, s.Client(), "sync")
+			if code != tc.wantExit {
+				t.Fatalf("sync = %d, want %d (stderr: %q)", code, tc.wantExit, stderr)
+			}
+			if len(stderr) != 0 {
+				t.Errorf("sync stderr = %q, want empty", stderr)
+			}
+			if got := syncResults(t, stdout); !slices.Equal(got, tc.wantResults) {
+				t.Errorf("sync results = %q, want %q", got, tc.wantResults)
+			}
+
+			if len(clock.sleeps) != tc.wantSleeps {
+				t.Errorf("sync waited %d times, want %d: %v", len(clock.sleeps), tc.wantSleeps, clock.sleeps)
+			}
+			for _, d := range clock.sleeps {
+				if tc.wantSleep != 0 && d != tc.wantSleep {
+					t.Errorf("sync waited %v, want %v", d, tc.wantSleep)
+				}
+			}
+
+			code, stdout, stderr = runAgainstNotion(t, dbPath, s.URL, s.Client(), "sync")
+			if code != 0 {
+				t.Fatalf("next sync = %d, want 0 (stderr: %q)", code, stderr)
+			}
+			if got := syncResults(t, stdout); !slices.Equal(got, tc.wantNextResults) {
+				t.Errorf("next sync results = %q, want %q", got, tc.wantNextResults)
+			}
+		})
+	}
+}
+
+// When the network goes down partway through a run, the third failure in a row stops it as offline.
+// The error counts the entry already synced and the ones still pending, and the next sync picks up
+// where it stopped (§6.3, §8)
+func TestRun_Sync_OfflineMidRun_ReturnsCounts(t *testing.T) {
+	emptyQuery := notionResponse{http.StatusOK, `{"object": "list", "results": [], "has_more": false, "next_cursor": null}`}
+
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	seedAttachTask(t, dbPath)
+
+	// The first entry is looked up and created, then every lookup for the second one is dropped
+	s, requested := fakeNotionSequence(t, map[string][]notionResponse{
+		entriesDataSourcePath: {entriesLinkedTo("tasks-ds")},
+		entriesQueryPath:      {emptyQuery, connectionDropped, connectionDropped, connectionDropped, emptyQuery},
+		pagesPath:             {pageCreated("entry-page-1"), pageCreated("entry-page-2"), pageCreated("entry-page-3")},
+	})
+	seedStoppedEntries(t, dbPath, s.URL, s.Client(), 3)
+
+	clock := &instantClock{}
+	code, stdout, stderr := runWithClock(t, clock, dbPath, s.URL, s.Client(), "sync")
+	if code != 6 {
+		t.Fatalf("sync = %d, want 6 (stderr: %q)", code, stderr)
+	}
+	checkErrorDocument(t, stdout, stderr, clierr.Offline)
+	checkOfflineCounts(t, stderr, 1, 2)
+	if len(clock.sleeps) != 2 {
+		t.Errorf("sync waited %d times, want 2, between the failures: %v", len(clock.sleeps), clock.sleeps)
+	}
+	want := slices.Concat([]string{entriesDataSourcePath}, slices.Repeat([]string{entriesQueryPath}, 4), []string{pagesPath})
+	if got := requested(); !slices.Equal(got, want) {
+		t.Errorf("sync requested %v, want %v", got, want)
+	}
+
+	code, stdout, stderr = runAgainstNotion(t, dbPath, s.URL, s.Client(), "sync")
+	if code != 0 {
+		t.Fatalf("next sync = %d, want 0 (stderr: %q)", code, stderr)
+	}
+	if got, want := syncResults(t, stdout), []string{"synced", "synced"}; !slices.Equal(got, want) {
+		t.Errorf("next sync results = %q, want %q", got, want)
+	}
+}
+
+// pageCreated is Notion's answer to creating the page with the given ID
+func pageCreated(id string) notionResponse {
+	return notionResponse{http.StatusOK, fmt.Sprintf(`{"object": "page", "id": %q}`, id)}
+}
+
+// seedStoppedEntries records n entries on the cached task, an hour apart, ready to sync
+func seedStoppedEntries(t *testing.T, dbPath, baseURL string, client *http.Client, n int) {
+	t.Helper()
+
+	start := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	for i := range n {
+		at := start.Add(time.Duration(i) * time.Hour)
+		steps := [][]string{
+			{"start", fmt.Sprintf("entry %d", i+1), "--task", attachTaskID, "--at", at.Format(time.RFC3339)},
+			{"stop", "--at", at.Add(30 * time.Minute).Format(time.RFC3339)},
+		}
+		for _, args := range steps {
+			if code, _, stderr := runAgainstNotion(t, dbPath, baseURL, client, args...); code != 0 {
+				t.Fatalf("%s entry %d = %d, want 0 (stderr: %q)", args[0], i+1, code, stderr)
+			}
+		}
+	}
+}
+
+// syncResults returns each result in a sync document as its state, followed by its error code if
+// it has one
+func syncResults(t *testing.T, stdout []byte) []string {
+	t.Helper()
+
+	var doc struct {
+		Results []struct {
+			State string `json:"state"`
+			Error *struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(stdout, &doc); err != nil {
+		t.Fatalf("unable to decode sync document %q: %v", stdout, err)
+	}
+
+	var results []string
+	for _, r := range doc.Results {
+		result := r.State
+		if r.Error != nil {
+			result += " " + r.Error.Code
+		}
+		results = append(results, result)
+	}
+	return results
+}
+
+// checkOfflineCounts fails the test unless the error document's details have the wanted counts
+func checkOfflineCounts(t *testing.T, stderr []byte, wantSynced, wantPending int) {
+	t.Helper()
 
 	var doc struct {
 		Error struct {
@@ -341,7 +513,7 @@ func TestRun_Sync_NotionUnreachable_ReturnsCounts(t *testing.T) {
 	if err := json.Unmarshal(stderr, &doc); err != nil {
 		t.Fatalf("unable to decode error document %q: %v", stderr, err)
 	}
-	if want := map[string]int{"synced": 0, "pending": 1}; !maps.Equal(doc.Error.Details, want) {
+	if want := map[string]int{"synced": wantSynced, "pending": wantPending}; !maps.Equal(doc.Error.Details, want) {
 		t.Errorf("error details = %v, want %v", doc.Error.Details, want)
 	}
 }

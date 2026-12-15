@@ -23,11 +23,11 @@ func newEntryListCmd(a *app) *cobra.Command {
 				return err
 			}
 
-			nowUTC := time.Now().UTC()
-			year, month, day := nowUTC.Date()
-			todayStart := time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
+			nowLocal := time.Now().UTC().In(loc)
+			year, month, day := nowLocal.Date()
+			todayStartUTC := time.Date(year, month, day, 0, 0, 0, 0, loc).UTC()
 
-			entries, err := a.db.ListEntries(cmd.Context(), store.DefaultContextID, todayStart)
+			entries, err := a.db.ListEntries(cmd.Context(), store.DefaultContextID, todayStartUTC)
 			if err != nil {
 				return err
 			}

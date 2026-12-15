@@ -29,9 +29,10 @@ func (l ListDoc) WriteTable(w io.Writer, loc *time.Location) error {
 
 		label := formatEntryLabel(e)
 		startFormatted := e.Start.t.In(loc).Format(localTimeFormat)
-		endFormatted, err := formatEntryEndTime(e, loc)
-		if err != nil {
-			return err
+
+		endFormatted := "-"
+		if e.End != nil {
+			endFormatted = (*e.End).t.In(loc).Format(localTimeFormat)
 		}
 
 		_, _ = fmt.Fprintf(tabW, "%s\t%s\t%s\t%s\t%s\n", e.ID, label, e.SyncState, startFormatted, endFormatted)

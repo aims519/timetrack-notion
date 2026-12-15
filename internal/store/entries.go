@@ -117,10 +117,11 @@ func (s *Store) ListEntries(ctx context.Context, contextID string, startUTC time
 		updated_at,
 		deleted_at
 		FROM entries
-		JOIN tasks ON entries.task_page_id = tasks.page_id
+		LEFT JOIN tasks ON entries.task_page_id = tasks.page_id
 			AND tasks.context_id = entries.context_id
 		WHERE entries.start_utc >= ?2
 		AND entries.context_id = ?1
+		AND entries.deleted_at IS NULL
 		ORDER BY entries.start_utc
 	`, contextID, startUTCStr)
 	if err != nil {

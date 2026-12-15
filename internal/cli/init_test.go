@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -46,6 +48,14 @@ type notionResponse struct {
 	status int
 	body   string
 }
+
+// connectionDropped makes fakeNotion close the connection without answering, as when the network
+// goes down during a run
+var connectionDropped = notionResponse{}
+
+// retryAfter is the wait fakeNotion asks for with every 429, as Notion does. It's longer than the
+// first backoff wait can be, so the two can't be confused
+const retryAfter = 7 * time.Second
 
 var (
 	databaseFound   = notionResponse{http.StatusOK, `{"object": "database", "data_sources": [{"id": "ds-1", "name": "Data source"}]}`}
@@ -119,6 +129,13 @@ func fakeNotionSequence(t *testing.T, responses map[string][]notionResponse) (*h
 			return
 		}
 
+		if res == connectionDropped {
+			panic(http.ErrAbortHandler)
+		}
+		if res.status == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+		}
+
 		w.WriteHeader(res.status)
 		if _, err := w.Write([]byte(res.body)); err != nil {
 			t.Errorf("writing response: %v", err)
@@ -159,12 +176,33 @@ func runInitOnDB(t *testing.T, dbPath, baseURL string, client *http.Client, args
 func runAgainstNotion(t *testing.T, dbPath, baseURL string, client *http.Client, args ...string) (int, []byte, []byte) {
 	t.Helper()
 
+	return runWithClock(t, &instantClock{}, dbPath, baseURL, client, args...)
+}
+
+// instantClock tells the real time but doesn't wait: Sleep records the wait and returns at once
+type instantClock struct {
+	sleeps []time.Duration
+}
+
+func (c *instantClock) NowUTC() time.Time {
+	return time.Now().UTC()
+}
+
+func (c *instantClock) Sleep(ctx context.Context, d time.Duration) error {
+	c.sleeps = append(c.sleeps, d)
+	return ctx.Err()
+}
+
+// runWithClock is runAgainstNotion for tests that check how long a sync waited
+func runWithClock(t *testing.T, clock syncClock, dbPath, baseURL string, client *http.Client, args ...string) (int, []byte, []byte) {
+	t.Helper()
+
 	t.Setenv("TT_DB", dbPath)
 	t.Setenv("TT_TIMEZONE", "UTC")
 	setNotionToken(t, ptr(initTestToken))
 
 	format := output.Table
-	a := &app{format: &format, notionBaseURL: baseURL, notionHTTPClient: client}
+	a := &app{format: &format, notionBaseURL: baseURL, notionHTTPClient: client, syncClock: clock}
 
 	var stdout, stderr bytes.Buffer
 	fullArgs := append(slices.Clone(args), "--output", "json")

@@ -43,7 +43,7 @@ func newSyncCmd(a *app) *cobra.Command {
 
 			retrySettings := sync.DefaultRetrySettings(rand.NewPCG(rand.Uint64(), rand.Uint64()))
 			runSettings := sync.RunSettings{RetryBlocked: retryBlocked}
-			results, err := sync.Run(ctx, a.db, notionClient, &syncClock{}, lockFilePath, retrySettings, runSettings)
+			results, err := sync.Run(ctx, a.db, notionClient, a.syncClock, lockFilePath, retrySettings, runSettings)
 
 			nonCancel := context.WithoutCancel(ctx)
 
@@ -112,17 +112,17 @@ func syncLockFilePath(dbPath string) string {
 	return dbPath + ".lock"
 }
 
-// syncClock gives sync the real time, in UTC
-type syncClock struct{}
+// realClock gives sync the real time, in UTC
+type realClock struct{}
 
 // NowUTC returns the current time in UTC
-func (c *syncClock) NowUTC() time.Time {
+func (c *realClock) NowUTC() time.Time {
 	return time.Now().UTC()
 }
 
 // Sleep starts a timer and waits for it to complete, interrupting if the given
 // context is cancelled
-func (c *syncClock) Sleep(ctx context.Context, d time.Duration) error {
+func (c *realClock) Sleep(ctx context.Context, d time.Duration) error {
 	timer := time.NewTimer(d)
 	select {
 	case <-ctx.Done():

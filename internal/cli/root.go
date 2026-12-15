@@ -130,7 +130,7 @@ func run(ctx context.Context, a *app, args []string, stdout, stderr io.Writer) i
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	format := output.Table                              // default
 	httpClient := http.Client{Timeout: 5 * time.Second} // 5 seconds per request
-	a := app{format: &format, notionBaseURL: notion.BaseURL, notionHTTPClient: &httpClient}
+	a := app{format: &format, notionBaseURL: notion.BaseURL, notionHTTPClient: &httpClient, syncClock: &realClock{}}
 
 	return run(ctx, &a, args, stdout, stderr)
 }

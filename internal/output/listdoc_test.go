@@ -1,6 +1,11 @@
 package output
 
-import "testing"
+import (
+	"bytes"
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestListDoc_Marshal_AllKeysPresentWithValues(t *testing.T) {
 	tests := []struct {
@@ -109,5 +114,51 @@ func TestListDoc_Marshal_Entries_PlainEntryObjectsInOrder(t *testing.T) {
 				t.Errorf("entries[%d] should not have a %s key", i, key)
 			}
 		}
+	}
+}
+
+func TestListDoc_WriteTable_WritesExpectedOutput(t *testing.T) {
+	// An hour ahead of UTC, so a time left in UTC shows up as an hour out
+	loc := time.FixedZone("UTC+1", 60*60)
+	description := "writing tests"
+	end := NewUTCTime(time.Date(2026, 1, 1, 10, 30, 0, 0, time.UTC))
+
+	stopped := Entry{ID: "1234", Start: NewUTCTime(time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)), End: &end, Description: &description, SyncState: "synced"}
+	running := Entry{ID: "5678", Start: NewUTCTime(time.Date(2026, 1, 1, 11, 0, 0, 0, time.UTC)), SyncState: "pending"}
+
+	// want holds the lines without their trailing newlines, as in the status table test
+	tests := []struct {
+		name    string
+		entries []Entry
+		want    []string
+	}{
+		{"no_entries", nil, []string{
+			`ID   Description   State   Start   End`,
+		}},
+		{"stopped", []Entry{stopped}, []string{
+			`ID     Description     State    Start   End`,
+			`1234   writing tests   synced   10:00   11:30`,
+		}},
+		// A running entry has no end time, and must not stop the others being listed
+		{"stopped_and_running", []Entry{stopped, running}, []string{
+			`ID     Description        State     Start   End`,
+			`1234   writing tests      synced    10:00   11:30`,
+			`5678   (no description)   pending   12:00   -`,
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := NewListDoc(tc.entries, 0, false, nil)
+			w := &bytes.Buffer{}
+
+			if err := doc.WriteTable(w, loc); err != nil {
+				t.Fatalf("WriteTable() error = %v", err)
+			}
+
+			if got, want := w.String(), strings.Join(tc.want, "\n")+"\n"; got != want {
+				t.Errorf("got %q, want %q", got, want)
+			}
+		})
 	}
 }

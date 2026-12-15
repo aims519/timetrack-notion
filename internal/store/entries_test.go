@@ -479,3 +479,112 @@ func checkNullString(t *testing.T, column string, got sql.NullString, want *stri
 		t.Errorf("%s = %q, want %q", column, got.String, *want)
 	}
 }
+
+// listStart is the start time the ListEntries tests list from
+var listStart = time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+
+func TestListEntries_Selection(t *testing.T) {
+	const (
+		start   = "2026-11-10T09:00:00.000000000Z"
+		end     = "2026-11-10T10:00:00.000000000Z"
+		deleted = "2026-11-10T11:00:00.000000000Z"
+	)
+
+	tests := []struct {
+		name  string
+		entry attachEntry
+		want  bool
+	}{
+		{name: "attached", entry: attachEntry{start: start, end: end, taskID: syncTaskID}, want: true},
+		{name: "unattached", entry: attachEntry{start: start, end: end}, want: true},
+		{name: "task_not_cached", entry: attachEntry{start: start, end: end, taskID: "not-in-the-cache"}, want: true},
+		{name: "running_attached", entry: attachEntry{start: start, taskID: syncTaskID}, want: true},
+		{name: "running_unattached", entry: attachEntry{start: start}, want: true},
+		{name: "synced", entry: attachEntry{start: start, end: end, taskID: syncTaskID, syncState: "synced"}, want: true},
+		{name: "blocked", entry: attachEntry{start: start, end: end, taskID: syncTaskID, syncState: "blocked"}, want: true},
+		{name: "deleted", entry: attachEntry{start: start, end: end, taskID: syncTaskID, deletedAt: deleted}, want: false},
+		{name: "deleted_unattached", entry: attachEntry{start: start, end: end, deletedAt: deleted}, want: false},
+
+		// An entry belongs to the day it started, whenever it ended (§3.2)
+		{name: "starts_on_boundary", entry: attachEntry{start: "2026-11-10T00:00:00.000000000Z", end: end}, want: true},
+		{name: "starts_just_before", entry: attachEntry{start: "2026-11-09T23:59:59.999000000Z", end: end}, want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st := openSyncTestStore(t)
+			tc.entry.id = entryA1
+			insertAttachEntries(t, st, []attachEntry{tc.entry})
+
+			got, err := st.ListEntries(t.Context(), testContextID, listStart)
+			if err != nil {
+				t.Fatalf("ListEntries() error = %v, want nil", err)
+			}
+
+			var want []string
+			if tc.want {
+				want = []string{entryA1}
+			}
+			if ids := entryIDs(got); !slices.Equal(ids, want) {
+				t.Errorf("ListEntries() ids = %v, want %v", ids, want)
+			}
+		})
+	}
+}
+
+// Entries are listed in the order they started, not the order they were added (§8)
+func TestListEntries_StartOrder(t *testing.T) {
+	st := openSyncTestStore(t)
+	insertAttachEntries(t, st, []attachEntry{
+		{id: entryA1, start: "2026-11-10T11:00:00.000000000Z"},
+		{id: entryB, start: "2026-11-10T09:00:00.000000000Z", end: "2026-11-10T09:30:00.000000000Z", taskID: syncTaskID},
+		{id: entryA2, start: "2026-11-10T10:00:00.000000000Z", end: "2026-11-10T10:30:00.000000000Z"},
+	})
+
+	got, err := st.ListEntries(t.Context(), testContextID, listStart)
+	if err != nil {
+		t.Fatalf("ListEntries() error = %v, want nil", err)
+	}
+
+	if ids, want := entryIDs(got), []string{entryB, entryA2, entryA1}; !slices.Equal(ids, want) {
+		t.Errorf("ListEntries() ids = %v, want %v", ids, want)
+	}
+}
+
+// Only the named context's entries are returned, each once, even when another context caches a
+// task with the same page ID
+func TestListEntries_OtherContext(t *testing.T) {
+	st := openSyncTestStore(t)
+	insertOtherContext(t, st)
+	insertListTasks(t, st, []listTask{{contextID: otherContextID, pageID: syncTaskID, name: "Write tests elsewhere"}})
+	insertAttachEntries(t, st, []attachEntry{
+		{id: entryA1, start: "2026-11-10T09:00:00.000000000Z", end: "2026-11-10T10:00:00.000000000Z", taskID: syncTaskID},
+	})
+	_, err := st.connectionPool.ExecContext(t.Context(), `
+		INSERT INTO entries (id, context_id, start_utc, end_utc, task_page_id, sync_state, updated_at)
+		VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
+		entryB, otherContextID, "2026-11-10T11:00:00.000000000Z", "2026-11-10T12:00:00.000000000Z", syncTaskID, "2026-11-10T12:00:00.000000000Z")
+	if err != nil {
+		t.Fatalf("insert entry in other context failed: %v", err)
+	}
+
+	got, err := st.ListEntries(t.Context(), testContextID, listStart)
+	if err != nil {
+		t.Fatalf("ListEntries() error = %v, want nil", err)
+	}
+
+	if ids, want := entryIDs(got), []string{entryA1}; !slices.Equal(ids, want) {
+		t.Fatalf("ListEntries() ids = %v, want %v", ids, want)
+	}
+	if got[0].TaskName == nil || *got[0].TaskName != "Write tests" {
+		t.Errorf("TaskName = %v, want the task from the entry's own context", got[0].TaskName)
+	}
+}
+
+func entryIDs(entries []Entry) []string {
+	var ids []string
+	for _, e := range entries {
+		ids = append(ids, e.ID)
+	}
+	return ids
+}

@@ -26,14 +26,12 @@ func syncPendingEntry(ctx context.Context, entriesDataSourceID string, e store.E
 
 	// check if page already exists
 	entryPageID := e.EntryPageID
-	if entryPageID == nil {
-		entryPage, found, err := m.FindEntryPage(ctx, entriesDataSourceID, "Local ID", e.ID)
-		if err != nil {
-			return Result{}, err
+	if e.EntryPageID == nil {
+		foundEntryPageID, findErr := findEntryPage(ctx, m, e.ID, entriesDataSourceID)
+		if findErr != nil {
+			return Result{}, findErr
 		}
-		if found {
-			entryPageID = &entryPage.ID
-		}
+		entryPageID = foundEntryPageID
 	}
 
 	// entries marked as deleted with no Notion page succeed
@@ -43,7 +41,26 @@ func syncPendingEntry(ctx context.Context, entriesDataSourceID string, e store.E
 	}
 
 	var err error
-	if entryPageID != nil && e.DeletedAt == nil {
+	// blocked entries with a missing time entry row handled here by trying to restore the row if it's trashed, and
+	// creating a new entry row if the last one was deleted
+	if entryPageID != nil && e.SyncState == string(StatusBlocked) && e.SyncErrorCode != nil && *e.SyncErrorCode == string(ErrorCodeRowMissing) && e.DeletedAt == nil {
+		err = restorePage(ctx, m, entriesDataSourceID, *entryPageID, title, description, e)
+
+		// Entry page is gone for good
+		if errors.Is(err, errEntryPageDeleted) {
+			foundPageID, findErr := findEntryPage(ctx, m, e.ID, entriesDataSourceID)
+			if findErr != nil {
+				return Result{}, findErr
+			}
+			entryPageID = foundPageID
+
+			if foundPageID != nil {
+				err = updatePage(ctx, m, entriesDataSourceID, *foundPageID, title, description, e)
+			} else {
+				entryPageID, err = createPage(ctx, m, entriesDataSourceID, title, description, e)
+			}
+		}
+	} else if entryPageID != nil && e.DeletedAt == nil {
 		err = updatePage(ctx, m, entriesDataSourceID, *entryPageID, title, description, e)
 	} else if entryPageID != nil && e.DeletedAt != nil {
 		err = trashPage(ctx, m, entriesDataSourceID, *entryPageID)
@@ -57,6 +74,19 @@ func syncPendingEntry(ctx context.Context, entriesDataSourceID string, e store.E
 	// success case
 	syncedAt := clock.NowUTC()
 	return syncResultSuccess(e, entryPageID, syncedAt), nil
+}
+
+// findEntryPage attempts to look up a Notion entry page using the Local ID property, and returns the page ID if found
+func findEntryPage(ctx context.Context, m notionEntryManager, entryID, entriesDataSourceID string) (*string, error) {
+	entryPage, found, err := m.FindEntryPage(ctx, entriesDataSourceID, "Local ID", entryID)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		return &entryPage.ID, nil
+	}
+
+	return nil, nil
 }
 
 // handleSyncError maps an error encountered during a sync operation to Notion to a Result,
@@ -79,7 +109,7 @@ func handleSyncError(e store.Entry, err error) (Result, error) {
 
 	var cliErr *clierr.Error
 	if errors.As(err, &cliErr) {
-		if errors.Is(err, errEntryPageMissing) {
+		if errors.Is(err, errEntryPageDeleted) || errors.Is(err, errEntryPageTrashed) {
 			return syncResultBlocked(e, ErrorCodeRowMissing, cliErr.Message), nil
 		}
 
@@ -224,20 +254,43 @@ func createPage(ctx context.Context, m notionEntryManager, entriesDataSourceID s
 	return &createdPage.ID, nil
 }
 
-// errEntryPageMissing is returned in the specific case when an entry's corresponding Notion page is not found
-var errEntryPageMissing = errors.New("entry page not found")
-
 // errTaskNotFound is returned in the specific case when an entry's task relation is not found
 var errTaskNotFound = errors.New("related task could not be found")
 
-// updatePage updates an entry's existing Notion page. A 404 could mean the data source is gone
-// or the entry's own page was deleted, so the data source is checked again: if the check
-// fails, that error is returned instead of the 404
+// errEntryPageDeleted is returned in the specific case when an entry's corresponding Notion page has been deleted and cannot be restored
+var errEntryPageDeleted = errors.New("entry page deleted")
+
+// errEntryPageTrashed is returned in the specific case when an entry's corresponding Notion page has been trashed and can be restored
+var errEntryPageTrashed = errors.New("entry page trashed")
+
+// updatePage updates an entry's existing Notion page with the provided entry details
 func updatePage(ctx context.Context, m notionEntryManager, entriesDataSourceID string, entryPageID string, title, description string, e store.Entry) error {
 	_, err := m.UpdateEntryPage(ctx, entryPageID, entriesDataSourceID, title, description, e.ID, *e.TaskPageID, e.StartUTC, *e.EndUTC)
 
 	var cliErr *clierr.Error
-	if errors.As(err, &cliErr) && cliErr.Code == clierr.NotFound {
+	if errors.As(err, &cliErr) {
+		return classifyWriteError(ctx, m, entriesDataSourceID, *cliErr, entryPageID)
+	}
+
+	return err
+}
+
+// restorePage updates an Entry page in Notion while also restoring it from the trash
+func restorePage(ctx context.Context, m notionEntryManager, entriesDataSourceID string, entryPageID string, title, description string, e store.Entry) error {
+	_, err := m.RestoreEntryPage(ctx, entryPageID, entriesDataSourceID, title, description, e.ID, *e.TaskPageID, e.StartUTC, *e.EndUTC)
+
+	var cliErr *clierr.Error
+	if errors.As(err, &cliErr) {
+		return classifyWriteError(ctx, m, entriesDataSourceID, *cliErr, entryPageID)
+	}
+
+	return err
+}
+
+// classifyWriteError handles error cases from Notion where either the entry page is not found, or a generic usage problem
+// and returns an error with appropriate detail
+func classifyWriteError(ctx context.Context, m notionEntryManager, entriesDataSourceID string, cliErr clierr.Error, entryPageID string) error {
+	if cliErr.Code == clierr.NotFound {
 		if err := checkDataSource(ctx, m, entriesDataSourceID); err != nil {
 			return err
 		}
@@ -246,7 +299,7 @@ func updatePage(ctx context.Context, m notionEntryManager, entriesDataSourceID s
 		_, pageErr := m.EntryPage(ctx, entryPageID, entriesDataSourceID)
 		if errors.As(pageErr, &entryPageErr) && entryPageErr.Code == clierr.NotFound {
 			// entry page not found => row_missing
-			return &clierr.Error{Code: clierr.NotFound, Message: "entry page deleted in Notion", Cause: errEntryPageMissing}
+			return &clierr.Error{Code: clierr.NotFound, Message: "entry page deleted in Notion", Cause: errEntryPageDeleted}
 		}
 		if pageErr != nil {
 			return pageErr
@@ -255,22 +308,22 @@ func updatePage(ctx context.Context, m notionEntryManager, entriesDataSourceID s
 		return &clierr.Error{Code: clierr.NotFound, Message: "task not found in Notion", Cause: errTaskNotFound}
 	}
 
-	if errors.As(err, &cliErr) && cliErr.Code == clierr.Usage {
+	if cliErr.Code == clierr.Usage {
 		page, pageErr := m.EntryPage(ctx, entryPageID, entriesDataSourceID)
 		var entryPageErr *clierr.Error
 		if errors.As(pageErr, &entryPageErr) && entryPageErr.Code == clierr.NotFound {
 			// entry page not found => row_missing
-			return &clierr.Error{Code: clierr.NotFound, Message: "entry page deleted in Notion", Cause: errEntryPageMissing}
+			return &clierr.Error{Code: clierr.NotFound, Message: "entry page deleted in Notion", Cause: errEntryPageDeleted}
 		}
 		if pageErr != nil {
 			return pageErr
 		}
 		if page.InTrash {
-			return &clierr.Error{Code: clierr.NotFound, Message: "entry page trashed in Notion", Cause: errEntryPageMissing}
+			return &clierr.Error{Code: clierr.NotFound, Message: "entry page trashed in Notion", Cause: errEntryPageTrashed}
 		}
 	}
 
-	return err
+	return &cliErr
 }
 
 // trashPage updates the in_trash property of the corresponding Notion page to true.

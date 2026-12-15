@@ -432,6 +432,118 @@ func TestRun_Sync_RetryBlocked(t *testing.T) {
 	}
 }
 
+// An entry whose row was trashed or deleted in Notion blocks a plain sync as row_missing (exit 1),
+// and --retry-blocked gets the row back (exit 0): a trashed one is restored, with no lookup or
+// create, and one deleted for good is looked up by Local ID and created again (§6.3, §8)
+func TestRun_Sync_RetryBlocked_RowMissing(t *testing.T) {
+	var (
+		dataSourceOK  = entriesLinkedTo("tasks-ds")
+		emptyQuery    = notionResponse{http.StatusOK, `{"object": "list", "results": [], "has_more": false, "next_cursor": null}`}
+		notFoundError = notionResponse{http.StatusNotFound, `{"object": "error", "status": 404, "code": "object_not_found", "message": "Could not find object."}`}
+		archived      = notionResponse{http.StatusBadRequest, `{"object": "error", "status": 400, "code": "validation_error", "message": "Can't edit block that is archived. You must unarchive the block before editing."}`}
+		pageTrashed   = notionResponse{http.StatusOK, `{"object": "page", "id": "entry-page-1", "in_trash": true}`}
+		restored      = notionResponse{http.StatusOK, `{"object": "page", "id": "entry-page-1", "in_trash": false}`}
+		created       = notionResponse{http.StatusOK, `{"object": "page", "id": "entry-page-1"}`}
+		recreated     = notionResponse{http.StatusOK, `{"object": "page", "id": "entry-page-2"}`}
+		pagePath      = pagesPath + "/entry-page-1"
+	)
+
+	tests := []struct {
+		name string
+		page []notionResponse // the first row's answers, after it's created
+		// Requests over all the syncs. Each run checks the data source once, and again after a 404
+		wantChecks  int
+		wantLookups int
+		wantCreates int
+	}{
+		{
+			name:       "trashed_restored",
+			page:       []notionResponse{archived, pageTrashed, restored},
+			wantChecks: 3, wantLookups: 1, wantCreates: 1,
+		},
+		{
+			name:       "deleted_recreated",
+			page:       []notionResponse{notFoundError, notFoundError, notFoundError, notFoundError},
+			wantChecks: 5, wantLookups: 2, wantCreates: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "test.db")
+			seedAttachTask(t, dbPath)
+
+			s, requested := fakeNotionSequence(t, map[string][]notionResponse{
+				entriesDataSourcePath: {dataSourceOK},
+				entriesQueryPath:      {emptyQuery},
+				pagesPath:             {created, recreated},
+				pagePath:              tc.page,
+			})
+
+			// Synced once so the row's page ID is stored, then attached again so it's pending
+			steps := [][]string{
+				{"start", "writing tests", "--task", attachTaskID, "--at", "2026-01-01T09:00:00Z"},
+				{"stop", "--at", "2026-01-01T10:00:00Z"},
+				{"sync"},
+				{"attach", attachTaskID},
+			}
+			for _, args := range steps {
+				code, _, stderr := runAgainstNotion(t, dbPath, s.URL, s.Client(), args...)
+				if code != 0 {
+					t.Fatalf("%s = %d, want 0 (stderr: %q)", args[0], code, stderr)
+				}
+			}
+
+			code, stdout, stderr := runAgainstNotion(t, dbPath, s.URL, s.Client(), "sync")
+			if code != 1 {
+				t.Fatalf("plain sync = %d, want 1 (stderr: %q)", code, stderr)
+			}
+			checkBlockedCode(t, stdout, "row_missing")
+
+			// The second retry has nothing left to sync, so it adds no requests to the counts below
+			for i, wantResults := range []int{1, 0} {
+				code, stdout, stderr = runAgainstNotion(t, dbPath, s.URL, s.Client(), "sync", "--retry-blocked")
+				if code != 0 {
+					t.Fatalf("retry %d = %d, want 0 (stderr: %q)", i+1, code, stderr)
+				}
+				if len(stderr) != 0 {
+					t.Errorf("retry %d stderr = %q, want empty", i+1, stderr)
+				}
+
+				var doc struct {
+					Results []struct {
+						State string `json:"state"`
+					} `json:"results"`
+				}
+				if err := json.Unmarshal(stdout, &doc); err != nil {
+					t.Fatalf("unable to decode sync document %q: %v", stdout, err)
+				}
+				if len(doc.Results) != wantResults {
+					t.Fatalf("retry %d produced %d results, want %d", i+1, len(doc.Results), wantResults)
+				}
+				for _, r := range doc.Results {
+					if r.State != "synced" {
+						t.Errorf("retry %d result state = %q, want %q", i+1, r.State, "synced")
+					}
+				}
+			}
+
+			want := slices.Concat(
+				slices.Repeat([]string{entriesDataSourcePath}, tc.wantChecks),
+				slices.Repeat([]string{entriesQueryPath}, tc.wantLookups),
+				slices.Repeat([]string{pagesPath}, tc.wantCreates),
+				slices.Repeat([]string{pagePath}, len(tc.page)),
+			)
+			if got := requested(); !slices.Equal(got, want) {
+				t.Errorf("requested %v, want %v", got, want)
+			}
+			if got := runStatus(t).Counts; got.Blocked != 0 || got.Pending != 0 {
+				t.Errorf("status counts = %+v, want none blocked or pending", got)
+			}
+		})
+	}
+}
+
 // A 404 on a create or update checks the data source again: gone stops the run, and found blocks
 // only that entry, which exits 1 with the sync document and no error document (§6.3, §8)
 func TestRun_Sync_PageNotFound_RechecksDataSource(t *testing.T) {

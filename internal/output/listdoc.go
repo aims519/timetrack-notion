@@ -1,5 +1,12 @@
 package output
 
+import (
+	"fmt"
+	"io"
+	"text/tabwriter"
+	"time"
+)
+
 // ListDoc is used in the list command
 type ListDoc struct {
 	BaseSchema
@@ -11,4 +18,24 @@ type ListDoc struct {
 
 func NewListDoc(entries []Entry, totalMinutes int, truncated bool, w []Warning) ListDoc {
 	return ListDoc{BaseSchema: BaseSchema{SchemaVersion}, Entries: ensureNotNil(entries), TotalMinutes: totalMinutes, Truncated: truncated, Warnings: ensureNotNil(w)}
+}
+
+func (l ListDoc) WriteTable(w io.Writer, loc *time.Location) error {
+	tabW := tabwriter.NewWriter(w, 0, 0, 3, ' ', tabwriter.TabIndent)
+
+	_, _ = fmt.Fprintf(tabW, "ID\tDescription\tState\tStart\tEnd\n")
+
+	for _, e := range l.Entries {
+
+		label := formatEntryLabel(e)
+		startFormatted := e.Start.t.In(loc).Format(localTimeFormat)
+		endFormatted, err := formatEntryEndTime(e, loc)
+		if err != nil {
+			return err
+		}
+
+		_, _ = fmt.Fprintf(tabW, "%s\t%s\t%s\t%s\t%s\n", e.ID, label, e.SyncState, startFormatted, endFormatted)
+	}
+
+	return tabW.Flush()
 }

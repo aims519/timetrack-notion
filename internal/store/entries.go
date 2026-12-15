@@ -99,3 +99,47 @@ func (s *Store) CompleteSync(ctx context.Context, entryID, syncState string, syn
 
 	return true, nil
 }
+
+// ListEntries returns a list of local time entries filtered by their start time
+func (s *Store) ListEntries(ctx context.Context, contextID string, startUTC time.Time) ([]Entry, error) {
+	startUTCStr := ToDBString(startUTC)
+	rows, err := s.connectionPool.QueryContext(ctx, `
+		SELECT
+		entries.id,
+		description,
+		start_utc,
+		end_utc,
+		task_page_id,
+		tasks.name,
+		entry_page_id,
+		sync_state,
+		sync_error_code,
+		updated_at,
+		deleted_at
+		FROM entries
+		JOIN tasks ON entries.task_page_id = tasks.page_id
+			AND tasks.context_id = entries.context_id
+		WHERE entries.start_utc >= ?2
+		AND entries.context_id = ?1
+		ORDER BY entries.start_utc
+	`, contextID, startUTCStr)
+	if err != nil {
+		return nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries: " + err.Error(), Cause: err, Details: map[string]any{"path": s.dbPath}}
+	}
+	defer func() { _ = rows.Close() }()
+
+	var results []Entry
+	for rows.Next() {
+		e, err := scanEntry(rows)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, e)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries", Cause: err, Details: map[string]any{"path": s.dbPath}}
+	}
+
+	return results, nil
+}

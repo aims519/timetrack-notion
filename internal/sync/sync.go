@@ -41,6 +41,8 @@ func syncPendingEntry(ctx context.Context, entriesDataSourceID string, e store.E
 	}
 
 	var err error
+	// blocked entries with a missing time entry row handled here by trying to restore the row if it's trashed, and
+	// creating a new entry row if the last one was deleted
 	if entryPageID != nil && e.SyncState == string(StatusBlocked) && e.SyncErrorCode != nil && *e.SyncErrorCode == string(ErrorCodeRowMissing) && e.DeletedAt == nil {
 		err = restorePage(ctx, m, entriesDataSourceID, *entryPageID, title, description, e)
 

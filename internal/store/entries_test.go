@@ -61,16 +61,17 @@ func openSyncTestStore(t *testing.T) *Store {
 	return st
 }
 
-func TestPendingEntries_Selection(t *testing.T) {
+func TestEntriesToSync_Selection(t *testing.T) {
 	const (
 		start = "2026-11-10T09:00:00.000000000Z"
 		end   = "2026-11-10T10:00:00.000000000Z"
 	)
 
 	tests := []struct {
-		name  string
-		entry attachEntry
-		want  bool
+		name         string
+		entry        attachEntry
+		retryBlocked bool
+		want         bool
 	}{
 		{name: "pending_stopped_attached", entry: attachEntry{start: start, end: end, taskID: syncTaskID, syncState: "pending"}, want: true},
 		{name: "failed_retried", entry: attachEntry{start: start, end: end, taskID: syncTaskID, syncState: "failed"}, want: true},
@@ -78,6 +79,13 @@ func TestPendingEntries_Selection(t *testing.T) {
 		{name: "blocked_skipped", entry: attachEntry{start: start, end: end, taskID: syncTaskID, syncState: "blocked"}, want: false},
 		{name: "running_waits", entry: attachEntry{start: start, taskID: syncTaskID, syncState: "pending"}, want: false},
 		{name: "unattached_waits", entry: attachEntry{start: start, end: end, syncState: "pending"}, want: false},
+
+		// --retry-blocked adds blocked entries and changes nothing else (§6.3)
+		{name: "retry_blocked_included", entry: attachEntry{start: start, end: end, taskID: syncTaskID, syncState: "blocked"}, retryBlocked: true, want: true},
+		{name: "retry_blocked_pending_included", entry: attachEntry{start: start, end: end, taskID: syncTaskID, syncState: "pending"}, retryBlocked: true, want: true},
+		{name: "retry_blocked_failed_included", entry: attachEntry{start: start, end: end, taskID: syncTaskID, syncState: "failed"}, retryBlocked: true, want: true},
+		{name: "retry_blocked_synced_skipped", entry: attachEntry{start: start, end: end, taskID: syncTaskID, syncState: "synced"}, retryBlocked: true, want: false},
+		{name: "retry_blocked_running_waits", entry: attachEntry{start: start, taskID: syncTaskID, syncState: "blocked"}, retryBlocked: true, want: false},
 	}
 
 	for _, tc := range tests {
@@ -86,9 +94,9 @@ func TestPendingEntries_Selection(t *testing.T) {
 			tc.entry.id = entryA1
 			insertAttachEntries(t, st, []attachEntry{tc.entry})
 
-			got, err := st.PendingEntries(t.Context(), testContextID)
+			got, err := st.EntriesToSync(t.Context(), testContextID, tc.retryBlocked)
 			if err != nil {
-				t.Fatalf("PendingEntries() error = %v, want nil", err)
+				t.Fatalf("EntriesToSync() error = %v, want nil", err)
 			}
 
 			ids := make([]string, 0, len(got))
@@ -96,13 +104,36 @@ func TestPendingEntries_Selection(t *testing.T) {
 				ids = append(ids, e.ID)
 			}
 			if found := slices.Contains(ids, entryA1); found != tc.want {
-				t.Errorf("PendingEntries() ids = %v, contains %q = %v, want %v", ids, entryA1, found, tc.want)
+				t.Errorf("EntriesToSync() ids = %v, contains %q = %v, want %v", ids, entryA1, found, tc.want)
 			}
 		})
 	}
 }
 
-func TestPendingEntries_Fields(t *testing.T) {
+// With --retry-blocked, blocked entries are synced in start order with the rest
+func TestEntriesToSync_RetryBlocked_StartOrder(t *testing.T) {
+	st := openSyncTestStore(t)
+	insertAttachEntries(t, st, []attachEntry{
+		{id: entryA1, start: "2026-11-10T11:00:00.000000000Z", end: "2026-11-10T12:00:00.000000000Z", taskID: syncTaskID, syncState: "pending"},
+		{id: entryA2, start: "2026-11-10T09:00:00.000000000Z", end: "2026-11-10T10:00:00.000000000Z", taskID: syncTaskID, syncState: "blocked"},
+		{id: entryB, start: "2026-11-10T10:00:00.000000000Z", end: "2026-11-10T10:30:00.000000000Z", taskID: syncTaskID, syncState: "failed"},
+	})
+
+	got, err := st.EntriesToSync(t.Context(), testContextID, true)
+	if err != nil {
+		t.Fatalf("EntriesToSync() error = %v, want nil", err)
+	}
+
+	ids := make([]string, 0, len(got))
+	for _, e := range got {
+		ids = append(ids, e.ID)
+	}
+	if want := []string{entryA2, entryB, entryA1}; !slices.Equal(ids, want) {
+		t.Errorf("EntriesToSync() ids = %v, want %v", ids, want)
+	}
+}
+
+func TestEntriesToSync_Fields(t *testing.T) {
 	st := openSyncTestStore(t)
 	insertAttachEntries(t, st, []attachEntry{{
 		id:          entryA1,
@@ -113,12 +144,12 @@ func TestPendingEntries_Fields(t *testing.T) {
 	}})
 	setEntryPageID(t, st, entryA1, "page-1")
 
-	got, err := st.PendingEntries(t.Context(), testContextID)
+	got, err := st.EntriesToSync(t.Context(), testContextID, false)
 	if err != nil {
-		t.Fatalf("PendingEntries() error = %v, want nil", err)
+		t.Fatalf("EntriesToSync() error = %v, want nil", err)
 	}
 	if len(got) != 1 {
-		t.Fatalf("PendingEntries() returned %d entries, want 1", len(got))
+		t.Fatalf("EntriesToSync() returned %d entries, want 1", len(got))
 	}
 	e := got[0]
 
@@ -153,7 +184,7 @@ func TestPendingEntries_Fields(t *testing.T) {
 
 // Only the named context's entries are returned, each once, even when another context caches a
 // task with the same page ID
-func TestPendingEntries_OtherContext(t *testing.T) {
+func TestEntriesToSync_OtherContext(t *testing.T) {
 	st := openSyncTestStore(t)
 	insertOtherContext(t, st)
 	insertListTasks(t, st, []listTask{{contextID: otherContextID, pageID: syncTaskID, name: "Write tests elsewhere"}})
@@ -168,9 +199,9 @@ func TestPendingEntries_OtherContext(t *testing.T) {
 		t.Fatalf("insert entry in other context failed: %v", err)
 	}
 
-	got, err := st.PendingEntries(t.Context(), testContextID)
+	got, err := st.EntriesToSync(t.Context(), testContextID, false)
 	if err != nil {
-		t.Fatalf("PendingEntries() error = %v, want nil", err)
+		t.Fatalf("EntriesToSync() error = %v, want nil", err)
 	}
 
 	if len(got) != 1 || got[0].ID != entryA1 {
@@ -178,22 +209,22 @@ func TestPendingEntries_OtherContext(t *testing.T) {
 		for _, e := range got {
 			ids = append(ids, e.ID)
 		}
-		t.Fatalf("PendingEntries() ids = %v, want [%s]", ids, entryA1)
+		t.Fatalf("EntriesToSync() ids = %v, want [%s]", ids, entryA1)
 	}
 	if got[0].TaskName == nil || *got[0].TaskName != "Write tests" {
 		t.Errorf("TaskName = %v, want the task from the entry's own context", got[0].TaskName)
 	}
 }
 
-func TestPendingEntries_NoneReturnsEmpty(t *testing.T) {
+func TestEntriesToSync_NoneReturnsEmpty(t *testing.T) {
 	st := openSyncTestStore(t)
 
-	got, err := st.PendingEntries(t.Context(), testContextID)
+	got, err := st.EntriesToSync(t.Context(), testContextID, false)
 	if err != nil {
-		t.Fatalf("PendingEntries() error = %v, want nil", err)
+		t.Fatalf("EntriesToSync() error = %v, want nil", err)
 	}
 	if len(got) != 0 {
-		t.Errorf("PendingEntries() = %v, want none", got)
+		t.Errorf("EntriesToSync() = %v, want none", got)
 	}
 }
 

@@ -7,8 +7,10 @@ import (
 	"github.com/aims519/timetrack-notion/internal/clierr"
 )
 
-// PendingEntries returns all entry rows that are pending sync to Notion
-func (s *Store) PendingEntries(ctx context.Context, contextID string) ([]Entry, error) {
+// EntriesToSync returns all entry rows that are pending sync to Notion.
+// When retryBlocked is true then blocked entries are included in the result and will be processed
+// by the sync run as such
+func (s *Store) EntriesToSync(ctx context.Context, contextID string, retryBlocked bool) ([]Entry, error) {
 	rows, err := s.connectionPool.QueryContext(ctx, `
 		SELECT
 		entries.id,
@@ -25,11 +27,14 @@ func (s *Store) PendingEntries(ctx context.Context, contextID string) ([]Entry, 
 		FROM entries
 		JOIN tasks ON entries.task_page_id = tasks.page_id
 			AND tasks.context_id = entries.context_id
-		WHERE entries.sync_state IN ('pending', 'failed')
+		WHERE (
+			entries.sync_state IN ('pending', 'failed')
+			OR (?2 = 1 AND entries.sync_state = 'blocked')
+		)
 		AND entries.context_id = ?1
 		AND entries.end_utc IS NOT NULL
 		ORDER BY entries.start_utc
-	`, contextID)
+	`, contextID, retryBlocked)
 	if err != nil {
 		return nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries: " + err.Error(), Cause: err, Details: map[string]any{"path": s.dbPath}}
 	}

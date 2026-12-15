@@ -327,6 +327,11 @@ func DefaultRetrySettings(source rand.Source) RetrySettings {
 	}
 }
 
+// RunSettings encapsulates settings passed to a sync run
+type RunSettings struct {
+	RetryBlocked bool
+}
+
 // withRetry wraps calls to Notion that should be retried in the event of a 429 or 5xx response.
 // If the network failure count reaches the max allowed, latest error is returned without a retry
 func withRetry[T any](ctx context.Context, clock clock, settings RetrySettings, networkFailures *int, op func() (T, error)) (T, error) {

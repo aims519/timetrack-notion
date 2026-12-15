@@ -31,7 +31,7 @@ type notionEntryManager interface {
 
 // Run executes all pending sync operations from the database. Will fail with sync_busy
 // if another process holds the lock
-func Run(ctx context.Context, s *store.Store, m notionEntryManager, clock clock, lockPath string, retrySettings RetrySettings) ([]Result, error) {
+func Run(ctx context.Context, s *store.Store, m notionEntryManager, clock clock, lockPath string, retrySettings RetrySettings, runSettings RunSettings) ([]Result, error) {
 	fileLock := flock.New(lockPath)
 
 	success, err := fileLock.TryLock()
@@ -54,7 +54,7 @@ func Run(ctx context.Context, s *store.Store, m notionEntryManager, clock clock,
 		return nil, &clierr.Error{Code: clierr.NotInitialised, Message: "Notion context not fully initialised, run 'tt init'"}
 	}
 
-	pending, err := s.PendingEntries(ctx, store.DefaultContextID)
+	pending, err := s.EntriesToSync(ctx, store.DefaultContextID, runSettings.RetryBlocked)
 	if err != nil {
 		return nil, err
 	}

@@ -1238,6 +1238,241 @@ func TestTrashEntryPage_Unreachable_ReturnsOffline(t *testing.T) {
 	}
 }
 
+func TestRestoreEntryPage_ReturnsPage(t *testing.T) {
+	const want = "entry-page-1"
+
+	s := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		responseBody := `{
+			"object": "page",
+			"id": "entry-page-1",
+			"created_time": "2026-11-10T09:30:00.000Z",
+			"last_edited_time": "2026-11-10T10:15:00.000Z",
+			"in_trash": false,
+			"properties": {
+				"Title": {"id": "title", "type": "title", "title": [{"plain_text": "Writing more tests"}]}
+			}
+		}`
+
+		if _, err := w.Write([]byte(responseBody)); err != nil {
+			t.Errorf("writing response: %v", err)
+		}
+	}))
+	t.Cleanup(s.Close)
+
+	nc := NewClient(s.URL, "test-token", s.Client())
+
+	start := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
+	got, err := nc.RestoreEntryPage(t.Context(), want, "entries-ds", "Writing more tests", "Writing more tests", "local-1", "task-page", start, start.Add(45*time.Minute))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if got.ID != want {
+		t.Errorf("page ID = %q, want %q", got.ID, want)
+	}
+	if got.InTrash {
+		t.Errorf("page in_trash = true, want false")
+	}
+}
+
+// A restore takes a trashed row out of the trash and updates it in one request (DESIGN.md §6.3): a
+// PATCH to the page with in_trash false and exactly what an update sends. in_trash has to be in the
+// body as false, as leaving it out would update the row and leave it in the trash
+func TestRestoreEntryPage_RequestShape(t *testing.T) {
+	const (
+		pageID       = "59833787-2cf9-4fdf-8782-e53db20768a5"
+		dataSourceID = "entries-ds"
+		title        = "Writing tests"
+		description  = "Tests for RestoreEntryPage"
+		localID      = "0b9e6c3a-1f2d-4e5a-8b7c-6d5e4f3a2b1c"
+		taskPageID   = "task-page"
+		token        = "test-token"
+	)
+
+	wantPath := "/pages/" + pageID
+	wantHeaders := map[string]string{
+		"Authorization":  "Bearer " + token,
+		"Notion-Version": "2026-03-11",
+		"Content-Type":   "application/json",
+	}
+
+	// The body of each request, in order: the update, then the restore
+	var bodies []map[string]any
+
+	s := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPatch {
+			t.Errorf("method = %q, want %q", r.Method, http.MethodPatch)
+		}
+
+		if r.URL.Path != wantPath {
+			t.Errorf("path = %q, want %q", r.URL.Path, wantPath)
+		}
+
+		for name, want := range wantHeaders {
+			if got := r.Header.Get(name); got != want {
+				t.Errorf("header %s = %q, want %q", name, got, want)
+			}
+		}
+
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("request body is not valid JSON: %v", err)
+		}
+		bodies = append(bodies, body)
+
+		if _, err := w.Write([]byte(`{"object": "page", "id": "` + pageID + `", "in_trash": false}`)); err != nil {
+			t.Errorf("writing response: %v", err)
+		}
+	}))
+	t.Cleanup(s.Close)
+
+	nc := NewClient(s.URL, token, s.Client())
+
+	start := time.Date(2026, 11, 10, 9, 1, 50, 0, time.UTC)
+	end := time.Date(2026, 11, 10, 9, 31, 10, 0, time.UTC)
+	if _, err := nc.UpdateEntryPage(t.Context(), pageID, dataSourceID, title, description, localID, taskPageID, start, end); err != nil {
+		t.Fatalf("UpdateEntryPage() unexpected error: %v", err)
+	}
+	if _, err := nc.RestoreEntryPage(t.Context(), pageID, dataSourceID, title, description, localID, taskPageID, start, end); err != nil {
+		t.Fatalf("RestoreEntryPage() unexpected error: %v", err)
+	}
+
+	if len(bodies) != 2 {
+		t.Fatalf("unexpected request count. Got %d, want 2", len(bodies))
+	}
+	update, restore := bodies[0], bodies[1]
+
+	inTrash, ok := restore["in_trash"]
+	if !ok {
+		t.Fatalf("restore body has no in_trash, want false: %v", restore)
+	}
+	if inTrash != false {
+		t.Errorf("restore in_trash = %v, want false", inTrash)
+	}
+
+	// TestUpdateEntryPage_RequestShape checks the properties themselves
+	delete(restore, "in_trash")
+	if !reflect.DeepEqual(restore, update) {
+		t.Errorf("restore body without in_trash = %v, want the update body %v", restore, update)
+	}
+}
+
+func TestRestoreEntryPage_ErrorResponse_ReturnsCLIError(t *testing.T) {
+	tests := []struct {
+		name     string
+		status   int
+		body     string
+		wantCode clierr.ErrorCode
+	}{
+		{
+			name:     "bad request",
+			status:   http.StatusBadRequest,
+			body:     `{"object": "error", "status": 400, "code": "validation_error", "message": "body failed validation"}`,
+			wantCode: clierr.Usage,
+		},
+		{
+			name:     "invalid token",
+			status:   http.StatusUnauthorized,
+			body:     `{"object": "error", "status": 401, "code": "unauthorized", "message": "API token is invalid."}`,
+			wantCode: clierr.AccessDenied,
+		},
+		{
+			// A row deleted for good, or a task deleted for good in its relation (DESIGN.md §6.3):
+			// telling them apart is the sync's job, so the client just reports the 404
+			name:     "page not found",
+			status:   http.StatusNotFound,
+			body:     `{"object": "error", "status": 404, "code": "object_not_found", "message": "Could not find page."}`,
+			wantCode: clierr.NotFound,
+		},
+		{
+			name:     "server error",
+			status:   http.StatusInternalServerError,
+			body:     `{"object": "error", "status": 500, "code": "internal_server_error", "message": "Unexpected error occurred."}`,
+			wantCode: clierr.Internal,
+		},
+		// Edge cases
+		{
+			name:     "error body is not JSON",
+			status:   http.StatusBadGateway,
+			body:     `<html><body>502 Bad Gateway</body></html>`,
+			wantCode: clierr.Internal,
+		},
+		{
+			// A 200 that can't be read must not look like a restored page
+			name:     "success body is not JSON",
+			status:   http.StatusOK,
+			body:     `<html><body>not JSON</body></html>`,
+			wantCode: clierr.Internal,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				if _, err := w.Write([]byte(tc.body)); err != nil {
+					t.Errorf("writing response: %v", err)
+				}
+			}))
+			t.Cleanup(s.Close)
+
+			nc := NewClient(s.URL, "test-token", s.Client())
+
+			start := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
+			got, err := nc.RestoreEntryPage(t.Context(), "entry-page-1", "entries-ds", "title", "description", "local-1", "task-page", start, start.Add(time.Hour))
+			if err == nil {
+				t.Fatalf("expected an error, got page %q", got.ID)
+			}
+
+			if got.ID != "" {
+				t.Errorf("expected no page alongside an error, got %q", got.ID)
+			}
+
+			var ce *clierr.Error
+			if !errors.As(err, &ce) {
+				t.Fatalf("error %v is not a *clierr.Error", err)
+			}
+
+			if ce.Code != tc.wantCode {
+				t.Errorf("error code = %q, want %q", ce.Code, tc.wantCode)
+			}
+		})
+	}
+}
+
+// When Notion can't be reached there's no HTTP status to map, so the error is offline (DESIGN.md §8)
+func TestRestoreEntryPage_Unreachable_ReturnsOffline(t *testing.T) {
+	const token = "secret-test-token"
+
+	// See TestQueryDataSource_Unreachable_ReturnsOffline for why this needs NewServer
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request to a closed server: %s %s", r.Method, r.URL.Path)
+	}))
+	nc := NewClient(s.URL, token, s.Client())
+
+	s.Close()
+
+	start := time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)
+	got, err := nc.RestoreEntryPage(t.Context(), "entry-page-1", "entries-ds", "title", "description", "local-1", "task-page", start, start.Add(time.Hour))
+	if err == nil {
+		t.Fatalf("expected an error, got page %q", got.ID)
+	}
+
+	var ce *clierr.Error
+	if !errors.As(err, &ce) {
+		t.Fatalf("error %v is not a *clierr.Error", err)
+	}
+
+	if ce.Code != clierr.Offline {
+		t.Errorf("error code = %q, want %q", ce.Code, clierr.Offline)
+	}
+
+	// The cause is printed with the error, so it must never carry the token (DESIGN.md §9)
+	if strings.Contains(err.Error(), token) || (ce.Cause != nil && strings.Contains(ce.Cause.Error(), token)) {
+		t.Errorf("error includes the token: %v", err)
+	}
+}
+
 // After a 400 on an entry with a page ID, the sync retrieves the page and reads in_trash to decide
 // what the 400 meant (DESIGN.md §6.1, §6.3), so both values must come through
 func TestEntryPage_ReturnsPage(t *testing.T) {

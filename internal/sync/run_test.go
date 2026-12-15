@@ -387,6 +387,91 @@ func TestRun_RetryBlocked(t *testing.T) {
 	}
 }
 
+// A row trashed in Notion blocks its entry as row_missing and keeps the stored page ID, so
+// --retry-blocked restores that row rather than creating another, and clears the code (§6.3)
+func TestRun_RetryBlocked_RestoresTrashedRow(t *testing.T) {
+	st, lockPath := openSyncStore(t, true)
+	entry := seedStoppedEntry(t, st, nil, testStart, testEnd)
+
+	// First run records the page, then attaching the task again makes the entry pending
+	first := &fakeEntryManager{createdPageID: "page-1"}
+	if _, err := Run(t.Context(), st, first, runClock(0), lockPath, testRetrySettings(), RunSettings{}); err != nil {
+		t.Fatalf("first Run() = %v, want nil", err)
+	}
+	if _, err := st.AttachTaskToEntry(t.Context(), entry.ID, testTaskID, runClock(time.Minute).NowUTC()); err != nil {
+		t.Fatalf("AttachTaskToEntry(): %v", err)
+	}
+
+	// The user trashes the row: Notion rejects the update, and the retrieve finds it in the trash
+	trashed := &fakeEntryManager{
+		updateErr:  map[string]error{entry.ID: &clierr.Error{Code: clierr.Usage, Message: "rejected request by Notion"}},
+		entryPages: map[string]notion.Page{"page-1": {ID: "page-1", InTrash: true}},
+	}
+	if _, err := Run(t.Context(), st, trashed, runClock(2*time.Minute), lockPath, testRetrySettings(), RunSettings{}); err != nil {
+		t.Fatalf("second Run() = %v, want nil", err)
+	}
+	checkStored(t, st, entry.ID, "blocked", "page-1", "row_missing")
+
+	m := &fakeEntryManager{createdPageID: "page-duplicate"}
+	results, err := Run(t.Context(), st, m, runClock(3*time.Minute), lockPath, testRetrySettings(), RunSettings{RetryBlocked: true})
+	if err != nil {
+		t.Fatalf("third Run() = %v, want nil", err)
+	}
+
+	if len(m.restores) != 1 || m.restores[0].pageID != "page-1" {
+		t.Errorf("RestoreEntryPage calls = %+v, want one for page-1", m.restores)
+	}
+	if len(m.updates) != 0 || len(m.creates) != 0 || len(m.finds) != 0 {
+		t.Errorf("updates = %d, creates = %d, finds = %d, want none", len(m.updates), len(m.creates), len(m.finds))
+	}
+	if len(results) != 1 || results[0].Status != StatusSynced {
+		t.Errorf("results = %+v, want one synced", results)
+	}
+	checkStored(t, st, entry.ID, "synced", "page-1", "")
+}
+
+// A row deleted for good is replaced by exactly one new row, whose ID is stored over the dead
+// one, so running --retry-blocked again has nothing left to do (§6.3)
+func TestRun_RetryBlocked_RecreatesDeletedRow(t *testing.T) {
+	st, lockPath := openSyncStore(t, true)
+	entry := seedStoppedEntry(t, st, nil, testStart, testEnd)
+	pageNotFound := &clierr.Error{Code: clierr.NotFound, Message: "object not found in Notion"}
+
+	// First run records the page, then attaching the task again makes the entry pending
+	first := &fakeEntryManager{createdPageID: "page-1"}
+	if _, err := Run(t.Context(), st, first, runClock(0), lockPath, testRetrySettings(), RunSettings{}); err != nil {
+		t.Fatalf("first Run() = %v, want nil", err)
+	}
+	if _, err := st.AttachTaskToEntry(t.Context(), entry.ID, testTaskID, runClock(time.Minute).NowUTC()); err != nil {
+		t.Fatalf("AttachTaskToEntry(): %v", err)
+	}
+
+	// Without the flag, a deleted row blocks the entry and isn't recreated
+	m := &fakeEntryManager{
+		createdPageID: "page-2",
+		updateErr:     map[string]error{entry.ID: pageNotFound},
+		restoreErr:    map[string]error{entry.ID: pageNotFound},
+		entryPageErr:  map[string]error{"page-1": pageNotFound},
+	}
+	if _, err := Run(t.Context(), st, m, runClock(2*time.Minute), lockPath, testRetrySettings(), RunSettings{}); err != nil {
+		t.Fatalf("second Run() = %v, want nil", err)
+	}
+	if len(m.creates) != 0 {
+		t.Errorf("CreateEntryPage called %d times without the flag, want 0", len(m.creates))
+	}
+	checkStored(t, st, entry.ID, "blocked", "page-1", "row_missing")
+
+	for i := range 2 {
+		if _, err := Run(t.Context(), st, m, runClock(time.Duration(3+i)*time.Minute), lockPath, testRetrySettings(), RunSettings{RetryBlocked: true}); err != nil {
+			t.Fatalf("retry %d: Run() = %v, want nil", i+1, err)
+		}
+		if len(m.creates) != 1 {
+			t.Errorf("CreateEntryPage called %d times after retry %d, want 1", len(m.creates), i+1)
+		}
+		checkStored(t, st, entry.ID, "synced", "page-2", "")
+	}
+}
+
 // --retry-blocked doesn't change a blocked entry until the run reaches it, so a run stopped before
 // then leaves it blocked rather than pending for the next run without the flag (§6.3)
 func TestRun_RetryBlocked_StoppedBeforeEntry(t *testing.T) {

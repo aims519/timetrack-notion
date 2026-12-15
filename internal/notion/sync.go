@@ -40,7 +40,8 @@ func relationItems(id string) []any {
 // - Start and End times are truncated to the minute and sent in UTC
 // - Does not check for an existing page before sending the request, as this is handled elsewhere
 func (c *Client) CreateEntryPage(ctx context.Context, dataSourceID, title, description, localID, taskPageID string, start, end time.Time) (Page, error) {
-	payload, err := entryPagePayload(dataSourceID, title, description, localID, taskPageID, start, end)
+	pagePayload := entryPagePayload(dataSourceID, title, description, localID, taskPageID, start, end)
+	payload, err := encodePagePayload(pagePayload)
 	if err != nil {
 		return Page{}, err
 	}
@@ -101,7 +102,8 @@ func (c *Client) FindEntryPage(ctx context.Context, entriesDataSourceID, localID
 
 // UpdateEntryPage sends a PATCH request to Notion to update a Page in the Time entries data source
 func (c *Client) UpdateEntryPage(ctx context.Context, pageID, dataSourceID, title, description, localID, taskPageID string, start, end time.Time) (Page, error) {
-	payload, err := entryPagePayload(dataSourceID, title, description, localID, taskPageID, start, end)
+	pagePayload := entryPagePayload(dataSourceID, title, description, localID, taskPageID, start, end)
+	payload, err := encodePagePayload(pagePayload)
 	if err != nil {
 		return Page{}, err
 	}
@@ -115,9 +117,8 @@ func (c *Client) UpdateEntryPage(ctx context.Context, pageID, dataSourceID, titl
 	return p, nil
 }
 
-// entryPagePayload builds and returns a JSON payload to be used in POST/PATCH requests
-// to Notion. Start and end times are truncated to the minute
-func entryPagePayload(dataSourceID, title, description, localID, taskPageID string, start, end time.Time) (*bytes.Reader, error) {
+// entryPagePayload builds and returns an unencoded object representing the Notion page. Start and end times are truncated to the minute
+func entryPagePayload(dataSourceID, title, description, localID, taskPageID string, start, end time.Time) obj {
 	startTruncated := start.UTC().Truncate(time.Minute).Format(time.RFC3339)
 	endTruncated := end.UTC().Truncate(time.Minute).Format(time.RFC3339)
 
@@ -133,7 +134,12 @@ func entryPagePayload(dataSourceID, title, description, localID, taskPageID stri
 		},
 	}
 
-	b, err := json.Marshal(body)
+	return body
+}
+
+// encodePagePayload encodes a plain object as JSON and returns a reader
+func encodePagePayload(payload obj) (*bytes.Reader, error) {
+	b, err := json.Marshal(payload)
 	if err != nil {
 		return nil, &clierr.Error{Code: clierr.Internal, Message: "unable to marshal entry page JSON", Cause: err}
 	}
@@ -154,6 +160,24 @@ func (c *Client) TrashEntryPage(ctx context.Context, pageID, dataSourceID string
 	var p Page
 	path := fmt.Sprintf("/pages/%s", pageID)
 	payload := bytes.NewReader(b)
+	if err := c.do(ctx, http.MethodPatch, path, payload, &p); err != nil {
+		return Page{}, err
+	}
+
+	return p, nil
+}
+
+// RestoreEntryPage updates a Time entries row from trashed to untrashed along with updating the provided properties
+func (c *Client) RestoreEntryPage(ctx context.Context, pageID, dataSourceID, title, description, localID, taskPageID string, start, end time.Time) (Page, error) {
+	pagePayload := entryPagePayload(dataSourceID, title, description, localID, taskPageID, start, end)
+	pagePayload["in_trash"] = false
+	payload, err := encodePagePayload(pagePayload)
+	if err != nil {
+		return Page{}, err
+	}
+
+	var p Page
+	path := fmt.Sprintf("/pages/%s", pageID)
 	if err := c.do(ctx, http.MethodPatch, path, payload, &p); err != nil {
 		return Page{}, err
 	}

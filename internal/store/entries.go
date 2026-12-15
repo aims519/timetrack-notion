@@ -7,7 +7,7 @@ import (
 	"github.com/aims519/timetrack-notion/internal/clierr"
 )
 
-// EntriesToSync returns all entry rows that are pending sync to Notion.
+// EntriesToSync returns all entry rows that should be synced to Notion.
 // When retryBlocked is true then blocked entries are included in the result and will be processed
 // by the sync run as such
 func (s *Store) EntriesToSync(ctx context.Context, contextID string, retryBlocked bool) ([]Entry, error) {

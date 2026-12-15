@@ -59,9 +59,9 @@ func testRetrySettings() RetrySettings {
 
 var _ notionEntryManager = (*fakeEntryManager)(nil)
 
-// entryPageCall records the arguments of one create or update request
+// entryPageCall records the arguments of one create, update or restore request
 type entryPageCall struct {
-	pageID       string // update only
+	pageID       string // update and restore only
 	dataSourceID string
 	title        string
 	description  string
@@ -85,6 +85,7 @@ type fakeEntryManager struct {
 	createErrSeq      map[string][]error   // one error per create, in order, then createErr
 	onCreate          func(localID string) // runs during each create, before it returns
 	updateErr         map[string]error
+	restoreErr        map[string]error       // returned by RestoreEntryPage, by local ID
 	trashErr          map[string]error       // by page ID, as a trash request has no local ID
 	entryPages        map[string]notion.Page // EntryPage results, by page ID
 	entryPageErr      map[string]error       // returned by EntryPage, by page ID
@@ -93,6 +94,7 @@ type fakeEntryManager struct {
 	finds       []string // local IDs looked up
 	creates     []entryPageCall
 	updates     []entryPageCall
+	restores    []entryPageCall
 	trashes     []string // page IDs trashed
 	retrieves   []string // page IDs retrieved
 }
@@ -169,6 +171,18 @@ func (f *fakeEntryManager) UpdateEntryPage(ctx context.Context, pageID, dataSour
 	return notion.Page{ID: pageID}, nil
 }
 
+func (f *fakeEntryManager) RestoreEntryPage(ctx context.Context, pageID, dataSourceID, title, description, localID, taskPageID string, start, end time.Time) (notion.Page, error) {
+	f.restores = append(f.restores, entryPageCall{pageID: pageID, dataSourceID: dataSourceID, title: title, description: description, localID: localID, taskPageID: taskPageID, start: start, end: end})
+	if err := abandoned(ctx); err != nil {
+		return notion.Page{}, err
+	}
+	if err := f.restoreErr[localID]; err != nil {
+		return notion.Page{}, err
+	}
+
+	return notion.Page{ID: pageID}, nil
+}
+
 func (f *fakeEntryManager) TrashEntryPage(ctx context.Context, pageID, dataSourceID string) (notion.Page, error) {
 	f.trashes = append(f.trashes, pageID)
 	if err := abandoned(ctx); err != nil {
@@ -205,7 +219,7 @@ func abandoned(ctx context.Context) error {
 
 // requests counts every Notion request the fake has answered
 func (f *fakeEntryManager) requests() int {
-	return len(f.dataSources) + len(f.finds) + len(f.creates) + len(f.updates) + len(f.trashes) + len(f.retrieves)
+	return len(f.dataSources) + len(f.finds) + len(f.creates) + len(f.updates) + len(f.restores) + len(f.trashes) + len(f.retrieves)
 }
 
 // openSyncStore opens a store in a temp directory with one cached task. With connected set,
@@ -280,8 +294,6 @@ func storedEntry(t *testing.T, st *store.Store, id string) store.Entry {
 	return store.Entry{}
 }
 
-// checkStored fails the test unless the entry has the wanted sync state and page ID, an empty
-// page ID meaning none
 // checkStored fails the test unless the stored entry has the wanted sync_state, entry_page_id and
 // sync_error_code, an empty want meaning none
 func checkStored(t *testing.T, st *store.Store, id, wantState, wantPageID, wantCode string) {

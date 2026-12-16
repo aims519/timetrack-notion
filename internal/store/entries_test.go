@@ -516,7 +516,7 @@ func TestListEntries_Selection(t *testing.T) {
 			tc.entry.id = entryA1
 			insertAttachEntries(t, st, []attachEntry{tc.entry})
 
-			got, err := st.ListEntries(t.Context(), testContextID, listStart)
+			got, err := st.ListEntries(t.Context(), testContextID, ListEntryArgs{StartUTC: listStart})
 			if err != nil {
 				t.Fatalf("ListEntries() error = %v, want nil", err)
 			}
@@ -532,6 +532,52 @@ func TestListEntries_Selection(t *testing.T) {
 	}
 }
 
+// --unattached and --unsynced each narrow the list to only those entries, and together list the
+// entries that are both (§3.2)
+func TestListEntries_Filters(t *testing.T) {
+	st := openSyncTestStore(t)
+	insertAttachEntries(t, st, []attachEntry{
+		{id: "synced", start: "2026-11-10T09:00:00.000000000Z", end: "2026-11-10T09:30:00.000000000Z", taskID: syncTaskID, syncState: "synced"},
+		{id: "pending", start: "2026-11-10T10:00:00.000000000Z", end: "2026-11-10T10:30:00.000000000Z", taskID: syncTaskID, syncState: "pending"},
+		{id: "failed", start: "2026-11-10T11:00:00.000000000Z", end: "2026-11-10T11:30:00.000000000Z", taskID: syncTaskID, syncState: "failed"},
+		{id: "blocked", start: "2026-11-10T12:00:00.000000000Z", end: "2026-11-10T12:30:00.000000000Z", taskID: syncTaskID, syncState: "blocked"},
+		// Its task has left the cache, so it has no task name but is still attached
+		{id: "task_gone", start: "2026-11-10T13:00:00.000000000Z", end: "2026-11-10T13:30:00.000000000Z", taskID: "not-in-the-cache", syncState: "synced"},
+		{id: "unattached", start: "2026-11-10T14:00:00.000000000Z", end: "2026-11-10T14:30:00.000000000Z"},
+		{id: "running", start: "2026-11-10T15:00:00.000000000Z"},
+
+		// Both match the filters, but a filter must not bring back what the plain list leaves out
+		{id: "deleted", start: "2026-11-10T08:00:00.000000000Z", end: "2026-11-10T08:30:00.000000000Z", deletedAt: "2026-11-10T16:00:00.000000000Z"},
+		{id: "day_before", start: "2026-11-09T09:00:00.000000000Z", end: "2026-11-09T09:30:00.000000000Z"},
+	})
+
+	tests := []struct {
+		name string
+		args ListEntryArgs
+		want []string
+	}{
+		{name: "no_filters", want: []string{"synced", "pending", "failed", "blocked", "task_gone", "unattached", "running"}},
+		{name: "unattached", args: ListEntryArgs{Unattached: true}, want: []string{"unattached", "running"}},
+		{name: "unsynced", args: ListEntryArgs{Unsynced: true}, want: []string{"pending", "failed", "blocked", "unattached", "running"}},
+		{name: "both", args: ListEntryArgs{Unattached: true, Unsynced: true}, want: []string{"unattached", "running"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.args.StartUTC = listStart
+
+			got, err := st.ListEntries(t.Context(), testContextID, tc.args)
+			if err != nil {
+				t.Fatalf("ListEntries() error = %v, want nil", err)
+			}
+
+			if ids := entryIDs(got); !slices.Equal(ids, tc.want) {
+				t.Errorf("ListEntries() ids = %v, want %v", ids, tc.want)
+			}
+		})
+	}
+}
+
 // Entries are listed in the order they started, not the order they were added (§8)
 func TestListEntries_StartOrder(t *testing.T) {
 	st := openSyncTestStore(t)
@@ -541,7 +587,7 @@ func TestListEntries_StartOrder(t *testing.T) {
 		{id: entryA2, start: "2026-11-10T10:00:00.000000000Z", end: "2026-11-10T10:30:00.000000000Z"},
 	})
 
-	got, err := st.ListEntries(t.Context(), testContextID, listStart)
+	got, err := st.ListEntries(t.Context(), testContextID, ListEntryArgs{StartUTC: listStart})
 	if err != nil {
 		t.Fatalf("ListEntries() error = %v, want nil", err)
 	}
@@ -568,7 +614,7 @@ func TestListEntries_OtherContext(t *testing.T) {
 		t.Fatalf("insert entry in other context failed: %v", err)
 	}
 
-	got, err := st.ListEntries(t.Context(), testContextID, listStart)
+	got, err := st.ListEntries(t.Context(), testContextID, ListEntryArgs{StartUTC: listStart})
 	if err != nil {
 		t.Fatalf("ListEntries() error = %v, want nil", err)
 	}

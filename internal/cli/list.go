@@ -9,8 +9,15 @@ import (
 	"github.com/spf13/cobra"
 )
 
+type entryListArgs struct {
+	unattached bool
+	unsynced   bool
+}
+
 // newEntryListCmd builds and returns the tt list command with associated flags
 func newEntryListCmd(a *app) *cobra.Command {
+	var ela entryListArgs
+
 	listCmd := &cobra.Command{
 		Use:     "list",
 		Example: "",
@@ -27,7 +34,12 @@ func newEntryListCmd(a *app) *cobra.Command {
 			year, month, day := nowLocal.Date()
 			todayStartUTC := time.Date(year, month, day, 0, 0, 0, 0, loc).UTC()
 
-			entries, err := a.db.ListEntries(cmd.Context(), store.DefaultContextID, todayStartUTC)
+			listArgs := store.ListEntryArgs{
+				StartUTC:   todayStartUTC,
+				Unattached: ela.unattached,
+				Unsynced:   ela.unsynced,
+			}
+			entries, err := a.db.ListEntries(cmd.Context(), store.DefaultContextID, listArgs)
 			if err != nil {
 				return err
 			}
@@ -47,6 +59,9 @@ func newEntryListCmd(a *app) *cobra.Command {
 			return output.Write(cmd.OutOrStdout(), cmd.ErrOrStderr(), *a.format, doc, loc)
 		},
 	}
+
+	listCmd.Flags().BoolVar(&ela.unattached, "unattached", false, "filter only entries that are not attached to a task")
+	listCmd.Flags().BoolVar(&ela.unsynced, "unsynced", false, "filter only entries that have not been successfully synced to Notion")
 
 	return listCmd
 }

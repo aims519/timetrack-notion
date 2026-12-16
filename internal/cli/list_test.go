@@ -3,8 +3,11 @@ package cli
 import (
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/aims519/timetrack-notion/internal/store"
 )
 
 // listOutput is the part of the list command's JSON output the Run tests check
@@ -17,12 +20,12 @@ type listOutput struct {
 	} `json:"entries"`
 }
 
-func runList(t *testing.T) listOutput {
+func runList(t *testing.T, flags ...string) listOutput {
 	t.Helper()
 
-	code, stdout, stderr := runTT(t, "list")
+	code, stdout, stderr := runTT(t, append([]string{"list"}, flags...)...)
 	if code != 0 {
-		t.Fatalf("list = %d, want 0 (stderr: %q)", code, stderr)
+		t.Fatalf("list %v = %d, want 0 (stderr: %q)", flags, code, stderr)
 	}
 
 	var got listOutput
@@ -105,5 +108,69 @@ func TestRun_List_TodayInLocalZone(t *testing.T) {
 	}
 	if running.End != nil {
 		t.Errorf("entries[1].end want null, got %q", *running.End)
+	}
+}
+
+// Each flag reaches its own filter. Which entries a filter matches is covered by the store tests
+func TestRun_List_Filters(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	t.Setenv("TT_DB", dbPath)
+	t.Setenv("TT_TIMEZONE", "UTC")
+	seedAttachTask(t, dbPath)
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	run := func(args ...string) {
+		t.Helper()
+		if code, _, stderr := runTT(t, args...); code != 0 {
+			t.Fatalf("%v = %d, want 0 (stderr: %q)", args, code, stderr)
+		}
+	}
+
+	run("start", "synced", "--task", attachTaskID)
+	run("stop")
+	onStore(t, dbPath, func(st *store.Store) {
+		entries, err := st.EntriesToSync(t.Context(), store.DefaultContextID, false)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("EntriesToSync() = %d entries, error %v, want 1 and nil", len(entries), err)
+		}
+		ok, err := st.CompleteSync(t.Context(), entries[0].ID, "synced", nil, nil, ptr("page-1"), entries[0].UpdatedAt, ptr(time.Now().UTC()))
+		if err != nil || !ok {
+			t.Fatalf("CompleteSync() = %v, error %v, want true and nil", ok, err)
+		}
+	})
+	run("start", "pending", "--task", attachTaskID)
+	run("stop")
+	run("start", "unattached")
+
+	tests := []struct {
+		name  string
+		flags []string
+		want  []string
+	}{
+		{name: "no_flags", want: []string{"synced", "pending", "unattached"}},
+		{name: "unattached", flags: []string{"--unattached"}, want: []string{"unattached"}},
+		{name: "unsynced", flags: []string{"--unsynced"}, want: []string{"pending", "unattached"}},
+		{name: "both", flags: []string{"--unattached", "--unsynced"}, want: []string{"unattached"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runList(t, tc.flags...)
+
+			if !time.Now().UTC().Truncate(24 * time.Hour).Equal(today) {
+				t.Skip("the day changed while the test ran")
+			}
+
+			var descriptions []string
+			for _, e := range got.Entries {
+				if e.Description == nil {
+					t.Fatalf("entry %s has no description", e.ID)
+				}
+				descriptions = append(descriptions, *e.Description)
+			}
+			if !slices.Equal(descriptions, tc.want) {
+				t.Errorf("list %v want %v, got %v", tc.flags, tc.want, descriptions)
+			}
+		})
 	}
 }

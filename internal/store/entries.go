@@ -100,9 +100,19 @@ func (s *Store) CompleteSync(ctx context.Context, entryID, syncState string, syn
 	return true, nil
 }
 
+// ListEntryArgs encapsulates filters and options that can be set when querying a list of time entries
+type ListEntryArgs struct {
+	StartUTC   time.Time
+	EndUTC     *time.Time
+	Unattached bool
+	Unsynced   bool
+	Limit      *int
+	Wide       bool
+}
+
 // ListEntries returns a list of local time entries filtered by their start time
-func (s *Store) ListEntries(ctx context.Context, contextID string, startUTC time.Time) ([]Entry, error) {
-	startUTCStr := ToDBString(startUTC)
+func (s *Store) ListEntries(ctx context.Context, contextID string, args ListEntryArgs) ([]Entry, error) {
+	startUTCStr := ToDBString(args.StartUTC)
 	rows, err := s.connectionPool.QueryContext(ctx, `
 		SELECT
 		entries.id,
@@ -122,8 +132,10 @@ func (s *Store) ListEntries(ctx context.Context, contextID string, startUTC time
 		WHERE entries.start_utc >= ?2
 		AND entries.context_id = ?1
 		AND entries.deleted_at IS NULL
+		AND (?3 = 0 OR entries.task_page_id IS NULL)
+		AND (?4 = 0 OR entries.sync_state <> 'synced')
 		ORDER BY entries.start_utc
-	`, contextID, startUTCStr)
+	`, contextID, startUTCStr, args.Unattached, args.Unsynced)
 	if err != nil {
 		return nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries: " + err.Error(), Cause: err, Details: map[string]any{"path": s.dbPath}}
 	}

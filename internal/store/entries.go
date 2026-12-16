@@ -107,7 +107,6 @@ type ListEntryArgs struct {
 	Unattached bool
 	Unsynced   bool
 	Limit      int
-	Wide       bool
 }
 
 // ListEntries returns a list of local time entries filtered by their start time

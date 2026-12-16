@@ -56,7 +56,6 @@ func newEntryListCmd(a *app) *cobra.Command {
 				Unattached: ela.unattached,
 				Unsynced:   ela.unsynced,
 				Limit:      ela.limit,
-				Wide:       ela.wide,
 			}
 			entries, truncated, err := a.db.ListEntries(cmd.Context(), store.DefaultContextID, listArgs)
 			if err != nil {

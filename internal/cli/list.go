@@ -17,6 +17,7 @@ type entryListArgs struct {
 	limit      int
 	since      string
 	until      string
+	week       bool
 	wide       bool
 }
 
@@ -102,6 +103,7 @@ func newEntryListCmd(a *app) *cobra.Command {
 	listCmd.Flags().StringVar(&ela.since, "since", "", "returns entries with a start time >= YYYY-MM-DD")
 	listCmd.Flags().StringVar(&ela.until, "until", "", "returns entries with a start time <= YYYY-MM-DD")
 	listCmd.Flags().BoolVar(&ela.wide, "wide", false, fmt.Sprintf(`show entry descriptions in full, otherwise they are cut to %v characters`, output.MaxEntryDescriptionLength))
+	listCmd.Flags().BoolVar(&ela.week, "week", false, "returns entries started during the current week (MON-SUN)")
 
 	return listCmd
 }
@@ -109,6 +111,23 @@ func newEntryListCmd(a *app) *cobra.Command {
 // validateEntryListArgs checks for invalid combinations of flags, required flags that are missing,
 // or flags with malformed values. Returns the UTC start and end times to be used in the store query.
 func validateEntryListArgs(ela entryListArgs, now time.Time, loc *time.Location) (startUTC time.Time, endUTC *time.Time, err error) {
+	if ela.week && (ela.since != "" || ela.until != "") {
+		return time.Time{}, nil, &clierr.Error{Code: clierr.Usage, Message: "--week cannot be used at the same time as --since/until"}
+	}
+
+	// calculate start of current week
+	if ela.week {
+		startOfWeek := now
+		for startOfWeek.Weekday() != time.Monday {
+			startOfWeek = startOfWeek.AddDate(0, 0, -1)
+		}
+
+		year, month, day := startOfWeek.Date()
+		startOfWeek = time.Date(year, month, day, 0, 0, 0, 0, loc)
+
+		return startOfWeek.UTC(), nil, nil
+	}
+
 	if ela.since != "" {
 		startUTC, err = timeparse.ParseDate(ela.since, loc, false)
 		if err != nil {

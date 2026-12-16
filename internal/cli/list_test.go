@@ -121,6 +121,58 @@ func TestRun_List_TodayInLocalZone(t *testing.T) {
 	}
 }
 
+// The week runs from midnight on Monday in the user's zone (§3.1), which as above never coincides
+// with midnight UTC. Which Monday it is for a given day is covered by TestValidateEntryListArgs_Success
+func TestRun_List_WeekInLocalZone(t *testing.T) {
+	const zone = "Pacific/Kiritimati"
+
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		t.Fatalf("LoadLocation(%q): %v", zone, err)
+	}
+
+	t.Setenv("TT_DB", filepath.Join(t.TempDir(), "test.db"))
+	t.Setenv("TT_TIMEZONE", zone)
+
+	currentMonday := func() time.Time {
+		now := time.Now().In(loc)
+		daysSinceMonday := (int(now.Weekday()) + 6) % 7
+		return time.Date(now.Year(), now.Month(), now.Day()-daysSinceMonday, 0, 0, 0, 0, loc)
+	}
+	monday := currentMonday()
+
+	// Last week's entry ends as this week begins, and the first of this week's starts at that moment
+	steps := [][]string{
+		{"start", "last week", "--at", monday.Add(-time.Minute).Format(time.RFC3339)},
+		{"stop", "--at", monday.Format(time.RFC3339)},
+		{"start", "monday midnight", "--at", monday.Format(time.RFC3339)},
+		{"stop"},
+		{"start", "running"},
+	}
+	for _, args := range steps {
+		if code, _, stderr := runTT(t, args...); code != 0 {
+			t.Fatalf("%v = %d, want 0 (stderr: %q)", args, code, stderr)
+		}
+	}
+
+	got := runList(t, "--week")
+
+	if !currentMonday().Equal(monday) {
+		t.Skip("the week changed while the test ran")
+	}
+
+	var descriptions []string
+	for _, e := range got.Entries {
+		if e.Description == nil {
+			t.Fatalf("entry %s has no description", e.ID)
+		}
+		descriptions = append(descriptions, *e.Description)
+	}
+	if want := []string{"monday midnight", "running"}; !slices.Equal(descriptions, want) {
+		t.Errorf("list --week want %q, got %q", want, descriptions)
+	}
+}
+
 // Each filter reaches the store, alone and together. Which entries a filter matches is covered by
 // the store tests
 func TestRun_List_Filters(t *testing.T) {
@@ -480,6 +532,16 @@ func TestValidateEntryListArgs_Success(t *testing.T) {
 		// On a day the clocks change, midnight has a different offset from the afternoon (§3.1)
 		{"today_clocks_go_forward", entryListArgs{}, time.Date(2026, 3, 29, 15, 0, 0, 0, loc), "2026-03-29T00:00:00Z", false},
 		{"today_clocks_go_back", entryListArgs{}, time.Date(2026, 10, 25, 15, 0, 0, 0, loc), "2026-10-24T23:00:00Z", false},
+
+		// The week starts on Monday, so Sunday is its last day and not its first (§3.1)
+		{"week_midweek", entryListArgs{week: true}, summer, "2026-07-05T23:00:00Z", false},
+		{"week_monday_midnight", entryListArgs{week: true}, time.Date(2026, 7, 6, 0, 0, 0, 0, loc), "2026-07-05T23:00:00Z", false},
+		{"week_sunday_last_second", entryListArgs{week: true}, time.Date(2026, 7, 12, 23, 59, 59, 0, loc), "2026-07-05T23:00:00Z", false},
+		{"week_started_last_month", entryListArgs{week: true}, time.Date(2026, 7, 1, 12, 0, 0, 0, loc), "2026-06-28T23:00:00Z", false},
+		{"week_started_last_year", entryListArgs{week: true}, time.Date(2027, 1, 1, 12, 0, 0, 0, loc), "2026-12-28T00:00:00Z", false},
+		// The clocks change on a Sunday, so Monday has a different offset from now
+		{"week_clocks_go_forward", entryListArgs{week: true}, time.Date(2026, 3, 29, 15, 0, 0, 0, loc), "2026-03-23T00:00:00Z", false},
+		{"week_clocks_go_back", entryListArgs{week: true}, time.Date(2026, 10, 25, 15, 0, 0, 0, loc), "2026-10-18T23:00:00Z", false},
 	}
 
 	for _, tc := range tests {
@@ -499,6 +561,49 @@ func TestValidateEntryListArgs_Success(t *testing.T) {
 	}
 }
 
+// Some zones put the clocks forward at midnight, so that day has no 00:00. The week still starts at
+// midnight on Monday, whichever day it's listed on
+func TestValidateEntryListArgs_Week_SkippedMidnight(t *testing.T) {
+	tests := []struct {
+		name      string
+		zone      string
+		day       string
+		wantStart string
+	}{
+		// 00:00 is skipped on Sunday 6 September
+		{"santiago_day_before", "America/Santiago", "2026-09-05", "2026-08-31T00:00:00-04:00"},
+		{"santiago_same_day", "America/Santiago", "2026-09-06", "2026-08-31T00:00:00-04:00"},
+		{"santiago_day_after", "America/Santiago", "2026-09-07", "2026-09-07T00:00:00-03:00"},
+
+		// 00:00 is skipped on Friday 24 April, so there are days left in the week after it
+		{"cairo_day_before", "Africa/Cairo", "2026-04-23", "2026-04-20T00:00:00+02:00"},
+		{"cairo_same_day", "Africa/Cairo", "2026-04-24", "2026-04-20T00:00:00+02:00"},
+		{"cairo_day_after", "Africa/Cairo", "2026-04-25", "2026-04-20T00:00:00+02:00"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			loc, err := time.LoadLocation(tc.zone)
+			if err != nil {
+				t.Fatalf("LoadLocation(%q): %v", tc.zone, err)
+			}
+			now, err := time.ParseInLocation("2006-01-02 15:04", tc.day+" 12:00", loc)
+			if err != nil {
+				t.Fatalf("ParseInLocation(%q): %v", tc.day, err)
+			}
+
+			start, _, err := validateEntryListArgs(entryListArgs{week: true}, now, loc)
+			if err != nil {
+				t.Fatalf("validateEntryListArgs() error = %v, want nil", err)
+			}
+
+			if got := start.In(loc).Format(time.RFC3339); got != tc.wantStart {
+				t.Errorf("start want %s, got %s", tc.wantStart, got)
+			}
+		})
+	}
+}
+
 func TestValidateEntryListArgs_Error(t *testing.T) {
 	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
 
@@ -513,6 +618,10 @@ func TestValidateEntryListArgs_Error(t *testing.T) {
 		{"until_before_since", entryListArgs{since: "2026-07-02", until: "2026-07-01"}, clierr.Usage},
 		// With no --since the list starts today, so an earlier --until can't match anything
 		{"until_before_today", entryListArgs{until: "2026-07-09"}, clierr.Usage},
+		// The dates are valid on their own, so it's --week that's refused
+		{"week_and_since", entryListArgs{week: true, since: "2026-07-01"}, clierr.Usage},
+		{"week_and_until", entryListArgs{week: true, until: "2026-07-10"}, clierr.Usage},
+		{"week_since_and_until", entryListArgs{week: true, since: "2026-07-01", until: "2026-07-10"}, clierr.Usage},
 	}
 
 	for _, tc := range tests {
@@ -546,6 +655,7 @@ func TestRun_List_Errors(t *testing.T) {
 		{"since_is_a_time", []string{"list", "--since", "2026-01-02T00:00:00Z"}, clierr.InvalidTime},
 		{"until_is_a_time", []string{"list", "--until", "09:00"}, clierr.InvalidTime},
 		{"until_before_since", []string{"list", "--since", "2026-01-02", "--until", "2026-01-01"}, clierr.Usage},
+		{"week_and_since", []string{"list", "--week", "--since", "2026-01-01"}, clierr.Usage},
 	}
 
 	for _, tc := range tests {

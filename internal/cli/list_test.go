@@ -314,7 +314,7 @@ func TestRun_List_Range(t *testing.T) {
 		{"1 jul noon", "2025-07-01T12:00:00+01:00"},
 		{"2 jul midnight", "2025-07-02T00:00:00+01:00"},
 		{"2 jul last second", "2025-07-02T23:59:59+01:00"},
-		{"2 jul last moment", "2025-07-02T23:59:59.9+01:00"},
+		{"2 jul last moment", "2025-07-02T23:59:59.999999999+01:00"},
 		{"3 jul midnight", "2025-07-03T00:00:00+01:00"},
 
 		// The clocks go back on 26 October, which is 25 hours long

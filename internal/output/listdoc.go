@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+// MaxEntryDescriptionLength is the maximum length of an entry description displayed in
+// the entry list table view, unless the --wide flag is set to true
 const MaxEntryDescriptionLength = 100
 
 // ListDoc is used in the list command
@@ -19,10 +21,12 @@ type ListDoc struct {
 	BaseWarnings
 }
 
+// NewListDoc constructs a ListDoc object using the provided entries and other metadata
 func NewListDoc(entries []Entry, totalMinutes int, truncated bool, wide bool, w []Warning) ListDoc {
 	return ListDoc{BaseSchema: BaseSchema{SchemaVersion}, Entries: ensureNotNil(entries), TotalMinutes: totalMinutes, Truncated: truncated, Wide: wide, Warnings: ensureNotNil(w)}
 }
 
+// WriteTable writes the tabular output for a ListDoc
 func (l ListDoc) WriteTable(w io.Writer, loc *time.Location) error {
 	tabW := tabwriter.NewWriter(w, 0, 0, 3, ' ', tabwriter.TabIndent)
 	_, _ = fmt.Fprintf(tabW, "ID\tDescription\tState\tStart\tEnd\n")

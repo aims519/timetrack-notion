@@ -79,14 +79,9 @@ func ParseDate(input string, loc *time.Location, includeFullDay bool) (time.Time
 	}
 
 	if includeFullDay {
-		// include the whole day up to the last ms, don't cut off at midnight
-		ms, err := time.ParseDuration("1ms")
-		if err != nil {
-			return time.Time{}, err
-		}
-
+		// include the whole day up to the last nanosecond, don't cut off at midnight
 		parsed = parsed.AddDate(0, 0, 1)
-		parsed = parsed.Add(-1 * ms)
+		parsed = parsed.Add(-1 * time.Nanosecond)
 	}
 
 	return parsed.UTC(), nil

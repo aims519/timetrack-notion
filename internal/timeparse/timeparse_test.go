@@ -193,8 +193,8 @@ func TestParseDate_Valid(t *testing.T) {
 	}
 }
 
-// With includeFullDay the result is the day's last moment, so it's always before the next midnight.
-// Entries start at any fraction of a second, so it must be within a millisecond of it
+// With includeFullDay the result is the day's last nanosecond. Entries are stored to the nanosecond,
+// so anything earlier would leave some out, and anything later would be in the next day
 func TestParseDate_IncludeFullDay(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -223,8 +223,8 @@ func TestParseDate_IncludeFullDay(t *testing.T) {
 				t.Errorf("got location %v, want UTC", ti.Location())
 			}
 
-			if gap := next.Sub(ti); gap <= 0 || gap > time.Millisecond {
-				t.Errorf("got %s, want the last millisecond before %s", ti.Format(time.RFC3339Nano), tc.nextMidnight)
+			if want := next.Add(-time.Nanosecond); !ti.Equal(want) {
+				t.Errorf("got %s, want %s", ti.Format(time.RFC3339Nano), want.Format(time.RFC3339Nano))
 			}
 		})
 	}

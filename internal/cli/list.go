@@ -1,0 +1,137 @@
+package cli
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/aims519/timetrack-notion/internal/clierr"
+	"github.com/aims519/timetrack-notion/internal/output"
+	"github.com/aims519/timetrack-notion/internal/store"
+	"github.com/aims519/timetrack-notion/internal/timeparse"
+	"github.com/spf13/cobra"
+)
+
+type entryListArgs struct {
+	unattached bool
+	unsynced   bool
+	limit      int
+	since      string
+	until      string
+	wide       bool
+}
+
+// newEntryListCmd builds and returns the tt list command with associated flags
+func newEntryListCmd(a *app) *cobra.Command {
+	var ela entryListArgs
+
+	listCmd := &cobra.Command{
+		Use:     "list",
+		Example: "",
+		Short:   "list time entries",
+		Long:    "entries are listed for the current day by default, in chronological order based on when they were started",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			// No args expected
+			if len(args) > 0 {
+				return &clierr.Error{Code: clierr.Usage, Message: fmt.Sprintf("unknown argument received: %q", args[0])}
+			}
+
+			if cmd.Flag("limit").Changed && ela.limit < 1 {
+				return &clierr.Error{Code: clierr.Usage, Message: "--limit must be at least 1"}
+			}
+
+			loc, err := timeparse.CurrentLocation()
+			if err != nil {
+				return err
+			}
+
+			nowUTC := time.Now().UTC()
+			nowLocal := nowUTC.In(loc)
+			startUTC, endUTC, err := validateEntryListArgs(ela, nowLocal, loc)
+			if err != nil {
+				return err
+			}
+
+			listArgs := store.ListEntryArgs{
+				StartUTC:   startUTC,
+				EndUTC:     endUTC,
+				Unattached: ela.unattached,
+				Unsynced:   ela.unsynced,
+			}
+			entries, err := a.db.ListEntries(cmd.Context(), store.DefaultContextID, listArgs)
+			if err != nil {
+				return err
+			}
+
+			// Calculate the total_minutes here and then apply any --limit
+			var totalMinutes int
+			for _, e := range entries {
+				// end should be now if the entry is not stopped
+				end := nowUTC
+				if e.EndUTC != nil {
+					end = *e.EndUTC
+				}
+
+				totalMinutes += timeparse.EntryMinutes(e.StartUTC, end)
+			}
+
+			var truncated bool
+			if ela.limit != store.NoLimit && len(entries) > ela.limit {
+				truncated = true // more rows exist but omitted
+				entries = entries[:ela.limit]
+			}
+
+			shortIDMap, err := buildShortIDMap(cmd.Context(), a.db)
+			if err != nil {
+				return err
+			}
+
+			var mappedEntries []output.Entry
+			for _, e := range entries {
+				mappedEntries = append(mappedEntries, mapDBEntry(e, shortIDMap))
+			}
+
+			doc := output.NewListDoc(mappedEntries, totalMinutes, truncated, ela.wide, nil)
+
+			return output.Write(cmd.OutOrStdout(), cmd.ErrOrStderr(), *a.format, doc, loc)
+		},
+	}
+
+	listCmd.Flags().BoolVar(&ela.unattached, "unattached", false, "filter only entries that are not attached to a task")
+	listCmd.Flags().BoolVar(&ela.unsynced, "unsynced", false, "filter only entries that have not been successfully synced to Notion")
+	listCmd.Flags().IntVar(&ela.limit, "limit", store.NoLimit, "optionally limit the number of results")
+	listCmd.Flags().StringVar(&ela.since, "since", "", "returns entries with a start time >= YYYY-MM-DD")
+	listCmd.Flags().StringVar(&ela.until, "until", "", "returns entries with a start time <= YYYY-MM-DD")
+	listCmd.Flags().BoolVar(&ela.wide, "wide", false, fmt.Sprintf(`show entry descriptions in full, otherwise they are cut to %v characters`, output.MaxEntryDescriptionLength))
+
+	return listCmd
+}
+
+// validateEntryListArgs checks for invalid combinations of flags, required flags that are missing,
+// or flags with malformed values. Returns the UTC start and end times to be used in the store query.
+func validateEntryListArgs(ela entryListArgs, now time.Time, loc *time.Location) (startUTC time.Time, endUTC *time.Time, err error) {
+	if ela.since != "" {
+		startUTC, err = timeparse.ParseDate(ela.since, loc, false)
+		if err != nil {
+			return startUTC, nil, err
+		}
+	} else {
+		// default to start of today if not since date provided
+		year, month, day := now.Date()
+		startUTC = time.Date(year, month, day, 0, 0, 0, 0, loc).UTC()
+	}
+
+	if ela.until != "" {
+		endTime, err := timeparse.ParseDate(ela.until, loc, true)
+		if err != nil {
+			return startUTC, nil, err
+		}
+
+		endUTC = &endTime
+
+		if endUTC.Before(startUTC) {
+			return startUTC, nil, &clierr.Error{Code: clierr.Usage, Message: "--until time cannot be before the start time (--since or start of current day)"}
+		}
+	}
+
+	return startUTC, endUTC, nil
+}

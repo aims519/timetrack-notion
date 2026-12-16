@@ -1,0 +1,577 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aims519/timetrack-notion/internal/clierr"
+	"github.com/aims519/timetrack-notion/internal/store"
+)
+
+// listOutput is the part of the list command's JSON output the Run tests check
+type listOutput struct {
+	Entries []struct {
+		ID          string         `json:"id"`
+		End         *string        `json:"end"`
+		Minutes     *int           `json:"minutes"`
+		Description *string        `json:"description"`
+		Task        *taskRefOutput `json:"task"`
+		SyncState   string         `json:"sync_state"`
+		SyncError   *string        `json:"sync_error"`
+	} `json:"entries"`
+	TotalMinutes int  `json:"total_minutes"`
+	Truncated    bool `json:"truncated"`
+}
+
+func runList(t *testing.T, flags ...string) listOutput {
+	t.Helper()
+
+	code, stdout, stderr := runTT(t, append([]string{"list"}, flags...)...)
+	if code != 0 {
+		t.Fatalf("list %v = %d, want 0 (stderr: %q)", flags, code, stderr)
+	}
+
+	var got listOutput
+	if err := json.Unmarshal(stdout, &got); err != nil {
+		t.Fatalf("unable to decode list output %q: %v", stdout, err)
+	}
+	return got
+}
+
+func TestRun_List_EmptyDatabase(t *testing.T) {
+	t.Setenv("TT_DB", filepath.Join(t.TempDir(), "test.db"))
+	t.Setenv("TT_TIMEZONE", "UTC")
+
+	// A JSON null would leave Entries nil
+	if got := runList(t); got.Entries == nil || len(got.Entries) != 0 || got.TotalMinutes != 0 {
+		t.Errorf("want an empty entries array and 0 minutes, got %+v", got)
+	}
+}
+
+// Today runs from midnight in the user's zone, not midnight UTC (§2). The zone is 14 hours ahead,
+// so the two midnights never coincide: whatever time the test runs, using the UTC one either
+// adds the entry from yesterday or loses the ones from today
+func TestRun_List_TodayInLocalZone(t *testing.T) {
+	const zone = "Pacific/Kiritimati"
+
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		t.Fatalf("LoadLocation(%q): %v", zone, err)
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	t.Setenv("TT_DB", dbPath)
+	t.Setenv("TT_TIMEZONE", zone)
+	seedAttachTask(t, dbPath)
+
+	year, month, day := time.Now().In(loc).Date()
+	midnight := time.Date(year, month, day, 0, 0, 0, 0, loc)
+
+	// Yesterday's entry ends as today begins. The first of today's starts at that moment and is
+	// attached; the second has no task and is left running
+	steps := [][]string{
+		{"start", "yesterday", "--at", midnight.Add(-time.Minute).Format(time.RFC3339)},
+		{"stop", "--at", midnight.Format(time.RFC3339)},
+		{"start", "attached", "--task", attachTaskID, "--at", midnight.Format(time.RFC3339)},
+		{"stop"},
+		{"start", "running"},
+	}
+	for _, args := range steps {
+		if code, _, stderr := runTT(t, args...); code != 0 {
+			t.Fatalf("%v = %d, want 0 (stderr: %q)", args, code, stderr)
+		}
+	}
+
+	got := runList(t)
+
+	if y, m, d := time.Now().In(loc).Date(); y != year || m != month || d != day {
+		t.Skip("the day changed while the test ran")
+	}
+
+	if len(got.Entries) != 2 {
+		t.Fatalf("entries want the 2 started today, got %d: %+v", len(got.Entries), got.Entries)
+	}
+
+	attached, running := got.Entries[0], got.Entries[1]
+	if attached.Description == nil || *attached.Description != "attached" {
+		t.Errorf("entries[0].description want %q, got %v", "attached", attached.Description)
+	}
+	if want := (taskRefOutput{PageID: attachTaskID, ShortID: "123456", Name: "Write tests"}); attached.Task == nil || *attached.Task != want {
+		t.Errorf("entries[0].task want %+v, got %+v", want, attached.Task)
+	}
+	if attached.End == nil {
+		t.Errorf("entries[0].end want a time, got null")
+	}
+
+	if running.Description == nil || *running.Description != "running" {
+		t.Errorf("entries[1].description want %q, got %v", "running", running.Description)
+	}
+	if running.Task != nil {
+		t.Errorf("entries[1].task want null, got %+v", *running.Task)
+	}
+	if running.End != nil {
+		t.Errorf("entries[1].end want null, got %q", *running.End)
+	}
+}
+
+// Each filter reaches the store, alone and together. Which entries a filter matches is covered by
+// the store tests
+func TestRun_List_Filters(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	t.Setenv("TT_DB", dbPath)
+	t.Setenv("TT_TIMEZONE", "UTC")
+	seedAttachTask(t, dbPath)
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	run := func(args ...string) {
+		t.Helper()
+		if code, _, stderr := runTT(t, args...); code != 0 {
+			t.Fatalf("%v = %d, want 0 (stderr: %q)", args, code, stderr)
+		}
+	}
+
+	run("start", "synced", "--task", attachTaskID)
+	run("stop")
+	onStore(t, dbPath, func(st *store.Store) {
+		entries, err := st.EntriesToSync(t.Context(), store.DefaultContextID, false)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("EntriesToSync() = %d entries, error %v, want 1 and nil", len(entries), err)
+		}
+		ok, err := st.CompleteSync(t.Context(), entries[0].ID, "synced", nil, nil, ptr("page-1"), entries[0].UpdatedAt, ptr(time.Now().UTC()))
+		if err != nil || !ok {
+			t.Fatalf("CompleteSync() = %v, error %v, want true and nil", ok, err)
+		}
+	})
+	run("start", "pending", "--task", attachTaskID)
+	run("stop")
+	run("start", "unattached")
+
+	tests := []struct {
+		name  string
+		flags []string
+		want  []string
+	}{
+		{name: "no_flags", want: []string{"synced", "pending", "unattached"}},
+		{name: "unattached", flags: []string{"--unattached"}, want: []string{"unattached"}},
+		{name: "unsynced", flags: []string{"--unsynced"}, want: []string{"pending", "unattached"}},
+		{name: "both", flags: []string{"--unattached", "--unsynced"}, want: []string{"unattached"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runList(t, tc.flags...)
+
+			if !time.Now().UTC().Truncate(24 * time.Hour).Equal(today) {
+				t.Skip("the day changed while the test ran")
+			}
+
+			var descriptions []string
+			for _, e := range got.Entries {
+				if e.Description == nil {
+					t.Fatalf("entry %s has no description", e.ID)
+				}
+				descriptions = append(descriptions, *e.Description)
+			}
+			if !slices.Equal(descriptions, tc.want) {
+				t.Errorf("list %v want %v, got %v", tc.flags, tc.want, descriptions)
+			}
+		})
+	}
+}
+
+// seedPastEntries records stopped entries on 1 January, plus one on the 2nd. Each entry's minutes
+// come from its start and end cut to the minute (§5), which the comments work out
+func seedPastEntries(t *testing.T, dbPath string) {
+	t.Helper()
+	seedAttachTask(t, dbPath)
+
+	for _, args := range [][]string{
+		{"start", "half hour", "--at", "2026-01-01T09:00:00Z"}, // 30
+		{"stop", "--at", "2026-01-01T09:30:00Z"},
+		{"start", "20 seconds", "--at", "2026-01-01T10:01:50Z"}, // 1, as it crosses a minute
+		{"stop", "--at", "2026-01-01T10:02:10Z"},
+		{"start", "59 seconds", "--at", "2026-01-01T11:00:00Z"}, // 0, as it doesn't
+		{"stop", "--at", "2026-01-01T11:00:59Z"},
+		{"start", "attached", "--task", attachTaskID, "--at", "2026-01-01T12:00:00Z"}, // 75
+		{"stop", "--at", "2026-01-01T13:15:00Z"},
+		{"start", "next day", "--at", "2026-01-02T09:00:00Z"}, // 20
+		{"stop", "--at", "2026-01-02T09:20:00Z"},
+	} {
+		if code, _, stderr := runTT(t, args...); code != 0 {
+			t.Fatalf("%v = %d, want 0 (stderr: %q)", args, code, stderr)
+		}
+	}
+}
+
+// --limit keeps the earliest entries, and truncated says whether any more matched. The total covers
+// every matching entry, so it's the same with or without a limit (§8)
+func TestRun_List_LimitAndTotal(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	t.Setenv("TT_DB", dbPath)
+	t.Setenv("TT_TIMEZONE", "UTC")
+	seedPastEntries(t, dbPath)
+
+	firstDay := []string{"--since", "2026-01-01", "--until", "2026-01-01"}
+	all := []string{"half hour", "20 seconds", "59 seconds", "attached"}
+
+	tests := []struct {
+		name          string
+		flags         []string
+		want          []string
+		wantTotal     int
+		wantTruncated bool
+	}{
+		{"no_limit", nil, all, 106, false},
+		{"one", []string{"--limit", "1"}, all[:1], 106, true},
+		{"two_fewer_than_matching", []string{"--limit", "2"}, all[:2], 106, true},
+		{"one_fewer_than_matching", []string{"--limit", "3"}, all[:3], 106, true},
+		// Exactly as many as match isn't truncated: there's nothing more to see
+		{"same_as_matching", []string{"--limit", "4"}, all, 106, false},
+		{"more_than_matching", []string{"--limit", "50"}, all, 106, false},
+
+		// Entries a filter leaves out count towards neither the limit nor the total
+		{"filtered", []string{"--unattached"}, all[:3], 31, false},
+		{"filtered_truncated", []string{"--unattached", "--limit", "1"}, all[:1], 31, true},
+		{"filtered_same_as_matching", []string{"--unattached", "--limit", "3"}, all[:3], 31, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := append(slices.Clone(firstDay), tc.flags...)
+			got := runList(t, flags...)
+
+			var descriptions []string
+			for _, e := range got.Entries {
+				if e.Description == nil {
+					t.Fatalf("entry %s has no description", e.ID)
+				}
+				descriptions = append(descriptions, *e.Description)
+			}
+			if !slices.Equal(descriptions, tc.want) {
+				t.Errorf("list %v want %q, got %q", flags, tc.want, descriptions)
+			}
+			if got.Truncated != tc.wantTruncated {
+				t.Errorf("list %v truncated want %v, got %v", flags, tc.wantTruncated, got.Truncated)
+			}
+			if got.TotalMinutes != tc.wantTotal {
+				t.Errorf("list %v total_minutes want %d, got %d", flags, tc.wantTotal, got.TotalMinutes)
+			}
+		})
+	}
+}
+
+// A running entry counts towards the total up to now, though its own minutes are null (§8)
+func TestRun_List_Total_RunningEntry(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	t.Setenv("TT_DB", dbPath)
+	t.Setenv("TT_TIMEZONE", "UTC")
+	seedPastEntries(t, dbPath)
+
+	if code, _, stderr := runTT(t, "start", "running", "--ago", "30m"); code != 0 {
+		t.Fatalf("start = %d, want 0 (stderr: %q)", code, stderr)
+	}
+
+	// --since an earlier day, so the running entry is listed even if it started before midnight.
+	// The stopped entries add up to 126. The running one is 30, or 31 if the minute has changed
+	const want = 126 + 30
+
+	for _, flags := range [][]string{{"--since", "2026-01-01"}, {"--since", "2026-01-01", "--limit", "1"}} {
+		got := runList(t, flags...)
+		if got.TotalMinutes != want && got.TotalMinutes != want+1 {
+			t.Errorf("list %v total_minutes want %d or %d, got %d", flags, want, want+1, got.TotalMinutes)
+		}
+	}
+
+	got := runList(t, "--since", "2026-01-01")
+	if len(got.Entries) != 6 {
+		t.Fatalf("entries want 6, got %d", len(got.Entries))
+	}
+	if running := got.Entries[5]; running.Minutes != nil {
+		t.Errorf("running entry's minutes want null, got %d", *running.Minutes)
+	}
+}
+
+// Both days are included in full, in the local zone (§3.2). Entries are in the past, so none would
+// be listed by default
+func TestRun_List_Range(t *testing.T) {
+	t.Setenv("TT_DB", filepath.Join(t.TempDir(), "test.db"))
+	t.Setenv("TT_TIMEZONE", "Europe/London")
+
+	entries := []struct {
+		description string
+		start       string
+	}{
+		// The clocks go forward on 30 March, which is 23 hours long
+		{"30 mar last hour", "2025-03-30T23:30:00+01:00"},
+		{"31 mar midnight", "2025-03-31T00:00:00+01:00"},
+		{"31 mar first hour", "2025-03-31T00:30:00+01:00"},
+
+		{"1 jul noon", "2025-07-01T12:00:00+01:00"},
+		{"2 jul midnight", "2025-07-02T00:00:00+01:00"},
+		{"2 jul last second", "2025-07-02T23:59:59+01:00"},
+		{"2 jul last moment", "2025-07-02T23:59:59.999999999+01:00"},
+		{"3 jul midnight", "2025-07-03T00:00:00+01:00"},
+
+		// The clocks go back on 26 October, which is 25 hours long
+		{"26 oct last hour", "2025-10-26T23:30:00Z"},
+		{"27 oct midnight", "2025-10-27T00:00:00Z"},
+	}
+	for _, e := range entries {
+		start, err := time.Parse(time.RFC3339, e.start)
+		if err != nil {
+			t.Fatalf("time.Parse(%q): %v", e.start, err)
+		}
+		steps := [][]string{
+			{"start", e.description, "--at", e.start},
+			{"stop", "--at", start.Add(time.Minute).Format(time.RFC3339)},
+		}
+		for _, args := range steps {
+			if code, _, stderr := runTT(t, args...); code != 0 {
+				t.Fatalf("%v = %d, want 0 (stderr: %q)", args, code, stderr)
+			}
+		}
+	}
+
+	tests := []struct {
+		name  string
+		flags []string
+		want  []string
+	}{
+		{"no_flags", nil, nil},
+		{"since", []string{"--since", "2025-10-26"}, []string{"26 oct last hour", "27 oct midnight"}},
+		{"since_and_until", []string{"--since", "2025-07-01", "--until", "2025-07-02"}, []string{"1 jul noon", "2 jul midnight", "2 jul last second", "2 jul last moment"}},
+		{"single_day", []string{"--since", "2025-07-02", "--until", "2025-07-02"}, []string{"2 jul midnight", "2 jul last second", "2 jul last moment"}},
+		{"clocks_go_forward", []string{"--since", "2025-03-30", "--until", "2025-03-30"}, []string{"30 mar last hour"}},
+		{"clocks_go_back", []string{"--since", "2025-10-26", "--until", "2025-10-26"}, []string{"26 oct last hour"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runList(t, tc.flags...)
+
+			var descriptions []string
+			for _, e := range got.Entries {
+				if e.Description == nil {
+					t.Fatalf("entry %s has no description", e.ID)
+				}
+				descriptions = append(descriptions, *e.Description)
+			}
+			if !slices.Equal(descriptions, tc.want) {
+				t.Errorf("list %v want %q, got %q", tc.flags, tc.want, descriptions)
+			}
+		})
+	}
+}
+
+// A blocked entry says why it's blocked, so a script can tell what to fix (§8)
+func TestRun_List_BlockedEntry_HasSyncError(t *testing.T) {
+	const message = "task not found in Notion"
+
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	t.Setenv("TT_DB", dbPath)
+	t.Setenv("TT_TIMEZONE", "UTC")
+	seedAttachTask(t, dbPath)
+
+	for _, args := range [][]string{
+		{"start", "blocked", "--task", attachTaskID, "--at", "2026-01-01T09:00:00Z"},
+		{"stop", "--at", "2026-01-01T10:00:00Z"},
+	} {
+		if code, _, stderr := runTT(t, args...); code != 0 {
+			t.Fatalf("%v = %d, want 0 (stderr: %q)", args, code, stderr)
+		}
+	}
+	onStore(t, dbPath, func(st *store.Store) {
+		entries, err := st.EntriesToSync(t.Context(), store.DefaultContextID, false)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("EntriesToSync() = %d entries, error %v, want 1 and nil", len(entries), err)
+		}
+		ok, err := st.CompleteSync(t.Context(), entries[0].ID, "blocked", ptr(message), ptr("task_not_found"), nil, entries[0].UpdatedAt, nil)
+		if err != nil || !ok {
+			t.Fatalf("CompleteSync() = %v, error %v, want true and nil", ok, err)
+		}
+	})
+
+	got := runList(t, "--since", "2026-01-01", "--unsynced")
+	if len(got.Entries) != 1 {
+		t.Fatalf("entries want 1, got %d", len(got.Entries))
+	}
+	e := got.Entries[0]
+	if e.SyncState != "blocked" {
+		t.Errorf("sync_state want blocked, got %q", e.SyncState)
+	}
+	if e.SyncError == nil || *e.SyncError != message {
+		t.Errorf("sync_error want %q, got %v", message, e.SyncError)
+	}
+}
+
+// --wide reaches the table, and leaves the JSON as it was. Where a description is cut is covered by
+// the output tests
+func TestRun_List_Wide(t *testing.T) {
+	t.Setenv("TT_DB", filepath.Join(t.TempDir(), "test.db"))
+	t.Setenv("TT_TIMEZONE", "UTC")
+
+	// Far longer than any sensible limit
+	description := strings.Repeat("x", 1000)
+	if code, _, stderr := runTT(t, "start", description, "--at", "2026-01-01T09:00:00Z"); code != 0 {
+		t.Fatalf("start = %d, want 0 (stderr: %q)", code, stderr)
+	}
+
+	tests := []struct {
+		name     string
+		flags    []string
+		wantFull bool
+	}{
+		{"no_flags", nil, false},
+		{"wide", []string{"--wide"}, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := append([]string{"--since", "2026-01-01"}, tc.flags...)
+
+			var stdout, stderr bytes.Buffer
+			args := append([]string{"list", "--output", "table"}, flags...)
+			if code := Run(context.Background(), args, &stdout, &stderr); code != 0 {
+				t.Fatalf("Run(%v) = %d, want 0 (stderr: %q)", args, code, stderr.String())
+			}
+			if got := strings.Contains(stdout.String(), description); got != tc.wantFull {
+				t.Errorf("Run(%v) shows the description in full = %v, want %v", args, got, tc.wantFull)
+			}
+
+			got := runList(t, flags...)
+			if len(got.Entries) != 1 || got.Entries[0].Description == nil || *got.Entries[0].Description != description {
+				t.Errorf("JSON list %v want the entry with its description in full, got %+v", flags, got.Entries)
+			}
+		})
+	}
+}
+
+// What the end includes is covered by TestRun_List_Range, so here it's only checked to be set
+func TestValidateEntryListArgs_Success(t *testing.T) {
+	loc, err := time.LoadLocation("Europe/London")
+	if err != nil {
+		t.Fatalf("LoadLocation(): %v", err)
+	}
+
+	summer := time.Date(2026, 7, 10, 12, 0, 0, 0, loc)
+
+	tests := []struct {
+		name      string
+		args      entryListArgs
+		now       time.Time
+		wantStart string
+		wantEnd   bool
+	}{
+		{"defaults_to_today", entryListArgs{}, summer, "2026-07-09T23:00:00Z", false},
+		{"since", entryListArgs{since: "2026-07-01"}, summer, "2026-06-30T23:00:00Z", false},
+		// The offset is the one in force on that date, not today's
+		{"since_before_clocks_changed", entryListArgs{since: "2026-01-05"}, summer, "2026-01-05T00:00:00Z", false},
+		{"since_and_until", entryListArgs{since: "2026-07-01", until: "2026-07-02"}, summer, "2026-06-30T23:00:00Z", true},
+		{"since_and_until_same_day", entryListArgs{since: "2026-07-01", until: "2026-07-01"}, summer, "2026-06-30T23:00:00Z", true},
+		{"until_today", entryListArgs{until: "2026-07-10"}, summer, "2026-07-09T23:00:00Z", true},
+
+		// On a day the clocks change, midnight has a different offset from the afternoon (§3.1)
+		{"today_clocks_go_forward", entryListArgs{}, time.Date(2026, 3, 29, 15, 0, 0, 0, loc), "2026-03-29T00:00:00Z", false},
+		{"today_clocks_go_back", entryListArgs{}, time.Date(2026, 10, 25, 15, 0, 0, 0, loc), "2026-10-24T23:00:00Z", false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			start, end, err := validateEntryListArgs(tc.args, tc.now, loc)
+			if err != nil {
+				t.Fatalf("validateEntryListArgs(%+v) error = %v, want nil", tc.args, err)
+			}
+
+			if got := start.Format(time.RFC3339); got != tc.wantStart {
+				t.Errorf("start want %s, got %s", tc.wantStart, got)
+			}
+			if got := end != nil; got != tc.wantEnd {
+				t.Errorf("end set want %v, got %v", tc.wantEnd, got)
+			}
+		})
+	}
+}
+
+func TestValidateEntryListArgs_Error(t *testing.T) {
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name     string
+		args     entryListArgs
+		wantCode clierr.ErrorCode
+	}{
+		// What counts as a date is covered by the ParseDate tests
+		{"since_malformed", entryListArgs{since: "yesterday"}, clierr.InvalidTime},
+		{"until_malformed", entryListArgs{until: "yesterday"}, clierr.InvalidTime},
+		{"until_before_since", entryListArgs{since: "2026-07-02", until: "2026-07-01"}, clierr.Usage},
+		// With no --since the list starts today, so an earlier --until can't match anything
+		{"until_before_today", entryListArgs{until: "2026-07-09"}, clierr.Usage},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := validateEntryListArgs(tc.args, now, time.UTC)
+
+			var cliErr *clierr.Error
+			if !errors.As(err, &cliErr) {
+				t.Fatalf("validateEntryListArgs(%+v) error = %v, want *clierr.Error", tc.args, err)
+			}
+			if cliErr.Code != tc.wantCode {
+				t.Errorf("error code want %q, got %q", tc.wantCode, cliErr.Code)
+			}
+		})
+	}
+}
+
+func TestRun_List_Errors(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		wantCode clierr.ErrorCode
+	}{
+		{"extra_argument", []string{"list", "everything"}, clierr.Usage},
+		// --output json comes first because flags after a bad one aren't parsed
+		{"limit_not_a_number", []string{"--output", "json", "list", "--limit", "ten"}, clierr.Usage},
+		// --limit must be at least 1 (DESIGN.md §8)
+		{"limit_zero", []string{"list", "--limit", "0"}, clierr.Usage},
+		{"limit_negative", []string{"list", "--limit", "-1"}, clierr.Usage},
+		// Only dates are accepted, not the times --at takes (DESIGN.md §3.2)
+		{"since_is_a_time", []string{"list", "--since", "2026-01-02T00:00:00Z"}, clierr.InvalidTime},
+		{"until_is_a_time", []string{"list", "--until", "09:00"}, clierr.InvalidTime},
+		{"until_before_since", []string{"list", "--since", "2026-01-02", "--until", "2026-01-01"}, clierr.Usage},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TT_DB", filepath.Join(t.TempDir(), "test.db"))
+			t.Setenv("TT_TIMEZONE", "UTC")
+
+			code, stdout, stderr := runTT(t, tc.args...)
+			if code != 2 {
+				t.Fatalf("Run(%v) = %d, want 2 (stderr: %q)", tc.args, code, stderr)
+			}
+			if len(stdout) != 0 {
+				t.Errorf("Run(%v) wrote to stdout on failure: %q", tc.args, stdout)
+			}
+
+			var doc struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(stderr, &doc); err != nil {
+				t.Fatalf("unable to decode error document %q: %v", stderr, err)
+			}
+			if doc.Error.Code != string(tc.wantCode) {
+				t.Errorf("error code want %q, got %q", tc.wantCode, doc.Error.Code)
+			}
+		})
+	}
+}

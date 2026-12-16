@@ -68,6 +68,7 @@ func scanEntryRow(ctx context.Context, tx *sql.Tx, id uuid.UUID) (Entry, error) 
 	tasks.name,
 	entry_page_id,
 	sync_state,
+	sync_error,
 	sync_error_code,
 	updated_at,
 	deleted_at
@@ -94,6 +95,7 @@ func scanEntry(s scanner) (Entry, error) {
 		&entry.TaskName,
 		&entry.EntryPageID,
 		&entry.SyncState,
+		&entry.SyncError,
 		&entry.SyncErrorCode,
 		&updatedAtUTCStr,
 		&deletedAtUTCStr,

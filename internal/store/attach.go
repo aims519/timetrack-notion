@@ -71,6 +71,7 @@ func entryByIDPrefix(ctx context.Context, tx *sql.Tx, prefix, dbPath, contextID 
 		tasks.name,
 		entries.entry_page_id,
 		entries.sync_state,
+		entries.sync_error,
 		entries.sync_error_code,
 		entries.updated_at,
 		entries.deleted_at

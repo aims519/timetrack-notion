@@ -11,6 +11,7 @@ type Entry struct {
 	TaskName      *string
 	EntryPageID   *string
 	SyncState     string
+	SyncError     *string
 	SyncErrorCode *string
 	UpdatedAt     time.Time
 	DeletedAt     *time.Time

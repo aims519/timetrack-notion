@@ -1,6 +1,15 @@
 package output
 
-import "testing"
+import (
+	"bytes"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+)
 
 func TestListDoc_Marshal_AllKeysPresentWithValues(t *testing.T) {
 	tests := []struct {
@@ -15,7 +24,7 @@ func TestListDoc_Marshal_AllKeysPresentWithValues(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			doc := NewListDoc([]Entry{newTestEntry()}, tc.totalMinutes, tc.truncated, nil)
+			doc := NewListDoc([]Entry{newTestEntry()}, tc.totalMinutes, tc.truncated, false, nil)
 
 			resultsMap := marshalAndDecodeDoc(t, doc)
 
@@ -55,7 +64,7 @@ func TestListDoc_Marshal_Entries_AlwaysAnArray(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			doc := NewListDoc(tc.entries, 0, false, nil)
+			doc := NewListDoc(tc.entries, 0, false, false, nil)
 
 			resultsMap := marshalAndDecodeDoc(t, doc)
 
@@ -77,7 +86,7 @@ func TestListDoc_Marshal_Entries_PlainEntryObjectsInOrder(t *testing.T) {
 	second := newTestEntry()
 	second.ID = "5678"
 
-	doc := NewListDoc([]Entry{first, second}, 0, false, nil)
+	doc := NewListDoc([]Entry{first, second}, 0, false, false, nil)
 
 	resultsMap := marshalAndDecodeDoc(t, doc)
 
@@ -109,5 +118,137 @@ func TestListDoc_Marshal_Entries_PlainEntryObjectsInOrder(t *testing.T) {
 				t.Errorf("entries[%d] should not have a %s key", i, key)
 			}
 		}
+	}
+}
+
+func TestListDoc_WriteTable_WritesExpectedOutput(t *testing.T) {
+	// An hour ahead of UTC, so a time left in UTC shows up as an hour out
+	loc := time.FixedZone("UTC+1", 60*60)
+	description := "writing tests"
+	end := NewUTCTime(time.Date(2026, 1, 1, 10, 30, 0, 0, time.UTC))
+
+	stopped := Entry{ID: "1234", Start: NewUTCTime(time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)), End: &end, Description: &description, SyncState: "synced"}
+	running := Entry{ID: "5678", Start: NewUTCTime(time.Date(2026, 1, 1, 11, 0, 0, 0, time.UTC)), SyncState: "pending"}
+
+	// want holds the lines without their trailing newlines, as in the status table test
+	tests := []struct {
+		name    string
+		entries []Entry
+		want    []string
+	}{
+		{"no_entries", nil, []string{
+			`ID   Description   State   Start   End`,
+		}},
+		{"stopped", []Entry{stopped}, []string{
+			`ID     Description     State    Start              End`,
+			`1234   writing tests   synced   2026-01-01 10:00   2026-01-01 11:30`,
+		}},
+		// A running entry has no end time, and must not stop the others being listed
+		{"stopped_and_running", []Entry{stopped, running}, []string{
+			`ID     Description        State     Start              End`,
+			`1234   writing tests      synced    2026-01-01 10:00   2026-01-01 11:30`,
+			`5678   (no description)   pending   2026-01-01 12:00   -`,
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := NewListDoc(tc.entries, 0, false, false, nil)
+			w := &bytes.Buffer{}
+
+			if err := doc.WriteTable(w, loc); err != nil {
+				t.Fatalf("WriteTable() error = %v", err)
+			}
+
+			if got, want := w.String(), strings.Join(tc.want, "\n")+"\n"; got != want {
+				t.Errorf("got %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// Descriptions are cut to a number of characters, not bytes, so text in any language is cut at the
+// same length and never partway through a character
+func TestListDoc_WriteTable_Description(t *testing.T) {
+	const limit = MaxEntryDescriptionLength
+
+	tests := []struct {
+		name        string
+		description string
+		wide        bool
+		want        string
+	}{
+		{"short", "writing tests", false, "writing tests"},
+		{"same_as_limit", strings.Repeat("x", limit), false, strings.Repeat("x", limit)},
+		{"one_over_limit", strings.Repeat("x", limit) + "y", false, strings.Repeat("x", limit)},
+		{"accented_same_as_limit", strings.Repeat("é", limit), false, strings.Repeat("é", limit)},
+		{"accented_over_limit", "x" + strings.Repeat("é", limit), false, "x" + strings.Repeat("é", limit-1)},
+		{"japanese_same_as_limit", strings.Repeat("日", limit), false, strings.Repeat("日", limit)},
+		{"japanese_over_limit", strings.Repeat("日", limit+1), false, strings.Repeat("日", limit)},
+		{"emoji_over_limit", strings.Repeat("🎉", limit+1), false, strings.Repeat("🎉", limit)},
+
+		{"wide_short", "writing tests", true, "writing tests"},
+		{"wide_over_limit", strings.Repeat("x", limit+50), true, strings.Repeat("x", limit+50)},
+		{"wide_japanese_over_limit", strings.Repeat("日", limit+50), true, strings.Repeat("日", limit+50)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := newTestEntry()
+			entry.Description = &tc.description
+			doc := NewListDoc([]Entry{entry}, 0, false, tc.wide, nil)
+			w := &bytes.Buffer{}
+
+			if err := doc.WriteTable(w, time.UTC); err != nil {
+				t.Fatalf("WriteTable() error = %v", err)
+			}
+
+			// The row is the second line, and at least 3 spaces separate its columns
+			lines := strings.Split(w.String(), "\n")
+			if len(lines) < 2 {
+				t.Fatalf("table want a header and a row, got %q", w.String())
+			}
+			columns := strings.SplitN(lines[1], "   ", 3)
+			if len(columns) != 3 {
+				t.Fatalf("row want at least 3 columns, got %q", lines[1])
+			}
+
+			if got := columns[1]; got != tc.want {
+				t.Errorf("description want %d characters %q, got %d characters %q",
+					utf8.RuneCountInString(tc.want), tc.want, utf8.RuneCountInString(got), got)
+			}
+		})
+	}
+}
+
+// Wide only changes the table: it isn't part of the JSON, which always has descriptions in full (§8)
+func TestListDoc_Marshal_WideNotInOutput(t *testing.T) {
+	description := strings.Repeat("x", MaxEntryDescriptionLength+50)
+
+	for _, wide := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wide_%v", wide), func(t *testing.T) {
+			entry := newTestEntry()
+			entry.Description = &description
+			doc := NewListDoc([]Entry{entry}, 0, false, wide, nil)
+
+			resultsMap := marshalAndDecodeDoc(t, doc)
+
+			want := []string{"entries", "schema_version", "total_minutes", "truncated", "warnings"}
+			if got := slices.Sorted(maps.Keys(resultsMap)); !slices.Equal(got, want) {
+				t.Errorf("Got keys %v, want %v", got, want)
+			}
+
+			entries, ok := resultsMap["entries"].([]any)
+			if !ok || len(entries) != 1 {
+				t.Fatalf("Got entries = %v, want 1 entry", resultsMap["entries"])
+			}
+			item, ok := entries[0].(map[string]any)
+			if !ok {
+				t.Fatalf("Got entries[0] = %v, want an object", entries[0])
+			}
+			if item["description"] != description {
+				t.Errorf("Got description %v, want all %d characters", item["description"], len(description))
+			}
+		})
 	}
 }

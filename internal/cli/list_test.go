@@ -23,6 +23,8 @@ type listOutput struct {
 		Minutes     *int           `json:"minutes"`
 		Description *string        `json:"description"`
 		Task        *taskRefOutput `json:"task"`
+		SyncState   string         `json:"sync_state"`
+		SyncError   *string        `json:"sync_error"`
 	} `json:"entries"`
 	TotalMinutes int  `json:"total_minutes"`
 	Truncated    bool `json:"truncated"`
@@ -365,6 +367,47 @@ func TestRun_List_Range(t *testing.T) {
 				t.Errorf("list %v want %q, got %q", tc.flags, tc.want, descriptions)
 			}
 		})
+	}
+}
+
+// A blocked entry says why it's blocked, so a script can tell what to fix (§8)
+func TestRun_List_BlockedEntry_HasSyncError(t *testing.T) {
+	const message = "task not found in Notion"
+
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	t.Setenv("TT_DB", dbPath)
+	t.Setenv("TT_TIMEZONE", "UTC")
+	seedAttachTask(t, dbPath)
+
+	for _, args := range [][]string{
+		{"start", "blocked", "--task", attachTaskID, "--at", "2026-01-01T09:00:00Z"},
+		{"stop", "--at", "2026-01-01T10:00:00Z"},
+	} {
+		if code, _, stderr := runTT(t, args...); code != 0 {
+			t.Fatalf("%v = %d, want 0 (stderr: %q)", args, code, stderr)
+		}
+	}
+	onStore(t, dbPath, func(st *store.Store) {
+		entries, err := st.EntriesToSync(t.Context(), store.DefaultContextID, false)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("EntriesToSync() = %d entries, error %v, want 1 and nil", len(entries), err)
+		}
+		ok, err := st.CompleteSync(t.Context(), entries[0].ID, "blocked", ptr(message), ptr("task_not_found"), nil, entries[0].UpdatedAt, nil)
+		if err != nil || !ok {
+			t.Fatalf("CompleteSync() = %v, error %v, want true and nil", ok, err)
+		}
+	})
+
+	got := runList(t, "--since", "2026-01-01", "--unsynced")
+	if len(got.Entries) != 1 {
+		t.Fatalf("entries want 1, got %d", len(got.Entries))
+	}
+	e := got.Entries[0]
+	if e.SyncState != "blocked" {
+		t.Errorf("sync_state want blocked, got %q", e.SyncState)
+	}
+	if e.SyncError == nil || *e.SyncError != message {
+		t.Errorf("sync_error want %q, got %v", message, e.SyncError)
 	}
 }
 

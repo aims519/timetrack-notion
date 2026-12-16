@@ -21,6 +21,7 @@ func (s *Store) EntriesToSync(ctx context.Context, contextID string, retryBlocke
 		tasks.name,
 		entry_page_id,
 		sync_state,
+		sync_error,
 		sync_error_code,
 		updated_at,
 		deleted_at
@@ -126,6 +127,7 @@ func (s *Store) ListEntries(ctx context.Context, contextID string, args ListEntr
 		tasks.name,
 		entry_page_id,
 		sync_state,
+		sync_error,
 		sync_error_code,
 		updated_at,
 		deleted_at

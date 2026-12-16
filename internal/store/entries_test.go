@@ -639,6 +639,52 @@ func TestListEntries_StartOrder(t *testing.T) {
 	}
 }
 
+// Every query that returns full entries includes the last sync error, and doesn't mix up its message
+// and code
+func TestEntryQueries_SyncError(t *testing.T) {
+	const message = "task not found in Notion"
+
+	queries := []struct {
+		name string
+		run  func(st *Store) ([]Entry, error)
+	}{
+		{"ListEntries", func(st *Store) ([]Entry, error) {
+			return st.ListEntries(t.Context(), testContextID, ListEntryArgs{StartUTC: listStart})
+		}},
+		{"EntriesToSync", func(st *Store) ([]Entry, error) {
+			return st.EntriesToSync(t.Context(), testContextID, true)
+		}},
+		{"ReadStatus", func(st *Store) ([]Entry, error) {
+			status, err := st.ReadStatus(t.Context(), listStart, listStart.AddDate(0, 0, 1))
+			return status.TodayEntries, err
+		}},
+	}
+
+	for _, q := range queries {
+		t.Run(q.name, func(t *testing.T) {
+			st := openSyncTestStore(t)
+			insertAttachEntries(t, st, []attachEntry{
+				{id: "blocked", start: "2026-11-10T09:00:00.000000000Z", end: "2026-11-10T09:30:00.000000000Z", taskID: syncTaskID, syncState: "blocked", syncError: message, syncCode: "task_not_found"},
+				{id: "pending", start: "2026-11-10T10:00:00.000000000Z", end: "2026-11-10T10:30:00.000000000Z", taskID: syncTaskID},
+			})
+
+			got, err := q.run(st)
+			if err != nil {
+				t.Fatalf("%s() error = %v, want nil", q.name, err)
+			}
+			if ids, want := entryIDs(got), []string{"blocked", "pending"}; !slices.Equal(ids, want) {
+				t.Fatalf("%s() ids = %v, want %v", q.name, ids, want)
+			}
+
+			blocked, pending := got[0], got[1]
+			checkStringPtr(t, "blocked SyncError", blocked.SyncError, ptr(message))
+			checkStringPtr(t, "blocked SyncErrorCode", blocked.SyncErrorCode, ptr("task_not_found"))
+			checkStringPtr(t, "pending SyncError", pending.SyncError, nil)
+			checkStringPtr(t, "pending SyncErrorCode", pending.SyncErrorCode, nil)
+		})
+	}
+}
+
 // Only the named context's entries are returned, each once, even when another context caches a
 // task with the same page ID
 func TestListEntries_OtherContext(t *testing.T) {

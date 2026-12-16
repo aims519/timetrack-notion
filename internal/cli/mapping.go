@@ -33,6 +33,7 @@ func mapDBEntry(e store.Entry, shortIDMap map[string]string) output.Entry {
 		Start:       output.NewUTCTime(e.StartUTC),
 		Description: e.Description,
 		SyncState:   e.SyncState,
+		SyncError:   e.SyncError,
 	}
 
 	if e.EndUTC != nil {

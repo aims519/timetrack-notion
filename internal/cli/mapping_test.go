@@ -154,6 +154,23 @@ func TestMapDBEntry_StoppedEntry(t *testing.T) {
 	}
 }
 
+// sync_error is the last sync error's message, not its code (DESIGN.md §4)
+func TestMapDBEntry_SyncError(t *testing.T) {
+	e := store.Entry{
+		ID:            "0605115f-a394-4b6d-a8f7-528408bbc44f",
+		StartUTC:      time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC),
+		SyncState:     "blocked",
+		SyncError:     ptr("task not found in Notion"),
+		SyncErrorCode: ptr("task_not_found"),
+	}
+
+	got := mapDBEntry(e, nil)
+
+	if got.SyncError == nil || *got.SyncError != "task not found in Notion" {
+		t.Errorf("SyncError want %q, got %v", "task not found in Notion", got.SyncError)
+	}
+}
+
 func TestMapNullableDBEntry(t *testing.T) {
 	description := "writing tests"
 	start := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)

@@ -131,6 +131,7 @@ func entriesStartedToday(ctx context.Context, tx *sql.Tx, start, end time.Time, 
 	tasks.name,
 	entry_page_id,
 	sync_state,
+	sync_error,
 	sync_error_code,
 	updated_at,
 	deleted_at

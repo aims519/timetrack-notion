@@ -106,12 +106,19 @@ type ListEntryArgs struct {
 	EndUTC     *time.Time
 	Unattached bool
 	Unsynced   bool
-	Limit      *int
+	Limit      int
 	Wide       bool
 }
 
 // ListEntries returns a list of local time entries filtered by their start time
-func (s *Store) ListEntries(ctx context.Context, contextID string, args ListEntryArgs) ([]Entry, error) {
+func (s *Store) ListEntries(ctx context.Context, contextID string, args ListEntryArgs) (entries []Entry, truncated bool, err error) {
+	var queryLimit int
+	if args.Limit == NoLimit {
+		queryLimit = -1
+	} else {
+		queryLimit = args.Limit + 1
+	}
+
 	startUTCStr := ToDBString(args.StartUTC)
 	rows, err := s.connectionPool.QueryContext(ctx, `
 		SELECT
@@ -135,24 +142,30 @@ func (s *Store) ListEntries(ctx context.Context, contextID string, args ListEntr
 		AND (?3 = 0 OR entries.task_page_id IS NULL)
 		AND (?4 = 0 OR entries.sync_state <> 'synced')
 		ORDER BY entries.start_utc
-	`, contextID, startUTCStr, args.Unattached, args.Unsynced)
+		LIMIT ?5
+	`, contextID, startUTCStr, args.Unattached, args.Unsynced, queryLimit)
 	if err != nil {
-		return nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries: " + err.Error(), Cause: err, Details: map[string]any{"path": s.dbPath}}
+		return nil, false, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries: " + err.Error(), Cause: err, Details: map[string]any{"path": s.dbPath}}
 	}
 	defer func() { _ = rows.Close() }()
 
 	var results []Entry
 	for rows.Next() {
+		if args.Limit != NoLimit && len(results) == args.Limit {
+			truncated = true // more rows exist but omitted
+			break
+		}
+
 		e, err := scanEntry(rows)
 		if err != nil {
-			return nil, err
+			return nil, truncated, err
 		}
 		results = append(results, e)
 	}
 
 	if err := rows.Err(); err != nil {
-		return nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries", Cause: err, Details: map[string]any{"path": s.dbPath}}
+		return nil, truncated, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries", Cause: err, Details: map[string]any{"path": s.dbPath}}
 	}
 
-	return results, nil
+	return results, truncated, nil
 }

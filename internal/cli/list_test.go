@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aims519/timetrack-notion/internal/clierr"
 	"github.com/aims519/timetrack-notion/internal/store"
 )
 
@@ -18,6 +19,7 @@ type listOutput struct {
 		Description *string        `json:"description"`
 		Task        *taskRefOutput `json:"task"`
 	} `json:"entries"`
+	Truncated bool `json:"truncated"`
 }
 
 func runList(t *testing.T, flags ...string) listOutput {
@@ -111,8 +113,9 @@ func TestRun_List_TodayInLocalZone(t *testing.T) {
 	}
 }
 
-// Each flag reaches its own filter. Which entries a filter matches is covered by the store tests
-func TestRun_List_Filters(t *testing.T) {
+// Each flag reaches the store, alone and together. Which entries a filter matches, and when a
+// limit truncates, are covered by the store tests
+func TestRun_List_Flags(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	t.Setenv("TT_DB", dbPath)
 	t.Setenv("TT_TIMEZONE", "UTC")
@@ -143,14 +146,18 @@ func TestRun_List_Filters(t *testing.T) {
 	run("start", "unattached")
 
 	tests := []struct {
-		name  string
-		flags []string
-		want  []string
+		name          string
+		flags         []string
+		want          []string
+		wantTruncated bool
 	}{
 		{name: "no_flags", want: []string{"synced", "pending", "unattached"}},
 		{name: "unattached", flags: []string{"--unattached"}, want: []string{"unattached"}},
 		{name: "unsynced", flags: []string{"--unsynced"}, want: []string{"pending", "unattached"}},
 		{name: "both", flags: []string{"--unattached", "--unsynced"}, want: []string{"unattached"}},
+		{name: "limit", flags: []string{"--limit", "2"}, want: []string{"synced", "pending"}, wantTruncated: true},
+		{name: "limit_same_as_matching", flags: []string{"--limit", "3"}, want: []string{"synced", "pending", "unattached"}},
+		{name: "limit_with_filter", flags: []string{"--unsynced", "--limit", "1"}, want: []string{"pending"}, wantTruncated: true},
 	}
 
 	for _, tc := range tests {
@@ -170,6 +177,50 @@ func TestRun_List_Filters(t *testing.T) {
 			}
 			if !slices.Equal(descriptions, tc.want) {
 				t.Errorf("list %v want %v, got %v", tc.flags, tc.want, descriptions)
+			}
+			if got.Truncated != tc.wantTruncated {
+				t.Errorf("list %v truncated want %v, got %v", tc.flags, tc.wantTruncated, got.Truncated)
+			}
+		})
+	}
+}
+
+func TestRun_List_Errors(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{"extra_argument", []string{"list", "everything"}},
+		// --output json comes first because flags after a bad one aren't parsed
+		{"limit_not_a_number", []string{"--output", "json", "list", "--limit", "ten"}},
+		// --limit must be at least 1 (DESIGN.md §8)
+		{"limit_zero", []string{"list", "--limit", "0"}},
+		{"limit_negative", []string{"list", "--limit", "-1"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TT_DB", filepath.Join(t.TempDir(), "test.db"))
+			t.Setenv("TT_TIMEZONE", "UTC")
+
+			code, stdout, stderr := runTT(t, tc.args...)
+			if code != 2 {
+				t.Fatalf("Run(%v) = %d, want 2 (stderr: %q)", tc.args, code, stderr)
+			}
+			if len(stdout) != 0 {
+				t.Errorf("Run(%v) wrote to stdout on failure: %q", tc.args, stdout)
+			}
+
+			var doc struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(stderr, &doc); err != nil {
+				t.Fatalf("unable to decode error document %q: %v", stderr, err)
+			}
+			if doc.Error.Code != string(clierr.Usage) {
+				t.Errorf("error code want %q, got %q", clierr.Usage, doc.Error.Code)
 			}
 		})
 	}

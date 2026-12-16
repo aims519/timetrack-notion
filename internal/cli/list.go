@@ -17,6 +17,7 @@ type entryListArgs struct {
 	limit      int
 	since      string
 	until      string
+	wide       bool
 }
 
 // newEntryListCmd builds and returns the tt list command with associated flags
@@ -55,6 +56,7 @@ func newEntryListCmd(a *app) *cobra.Command {
 				Unattached: ela.unattached,
 				Unsynced:   ela.unsynced,
 				Limit:      ela.limit,
+				Wide:       ela.wide,
 			}
 			entries, truncated, err := a.db.ListEntries(cmd.Context(), store.DefaultContextID, listArgs)
 			if err != nil {
@@ -71,7 +73,7 @@ func newEntryListCmd(a *app) *cobra.Command {
 				mappedEntries = append(mappedEntries, mapDBEntry(e, shortIDMap))
 			}
 
-			doc := output.NewListDoc(mappedEntries, 0, truncated, nil)
+			doc := output.NewListDoc(mappedEntries, 0, truncated, ela.wide, nil)
 
 			return output.Write(cmd.OutOrStdout(), cmd.ErrOrStderr(), *a.format, doc, loc)
 		},
@@ -82,6 +84,7 @@ func newEntryListCmd(a *app) *cobra.Command {
 	listCmd.Flags().IntVar(&ela.limit, "limit", store.NoLimit, "optionally limit the number of results")
 	listCmd.Flags().StringVar(&ela.since, "since", "", "returns entries with a start time >= YYYY-MM-DD")
 	listCmd.Flags().StringVar(&ela.until, "until", "", "returns entries with a start time <= YYYY-MM-DD")
+	listCmd.Flags().BoolVar(&ela.wide, "wide", false, fmt.Sprintf(`show entry descriptions in full, otherwise they are cut to %v characters`, output.MaxEntryDescriptionLength))
 
 	return listCmd
 }

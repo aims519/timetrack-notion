@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -253,6 +256,48 @@ func TestRun_List_Range(t *testing.T) {
 			}
 			if !slices.Equal(descriptions, tc.want) {
 				t.Errorf("list %v want %q, got %q", tc.flags, tc.want, descriptions)
+			}
+		})
+	}
+}
+
+// --wide reaches the table, and leaves the JSON as it was. Where a description is cut is covered by
+// the output tests
+func TestRun_List_Wide(t *testing.T) {
+	t.Setenv("TT_DB", filepath.Join(t.TempDir(), "test.db"))
+	t.Setenv("TT_TIMEZONE", "UTC")
+
+	// Far longer than any sensible limit
+	description := strings.Repeat("x", 1000)
+	if code, _, stderr := runTT(t, "start", description, "--at", "2026-01-01T09:00:00Z"); code != 0 {
+		t.Fatalf("start = %d, want 0 (stderr: %q)", code, stderr)
+	}
+
+	tests := []struct {
+		name     string
+		flags    []string
+		wantFull bool
+	}{
+		{"no_flags", nil, false},
+		{"wide", []string{"--wide"}, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := append([]string{"--since", "2026-01-01"}, tc.flags...)
+
+			var stdout, stderr bytes.Buffer
+			args := append([]string{"list", "--output", "table"}, flags...)
+			if code := Run(context.Background(), args, &stdout, &stderr); code != 0 {
+				t.Fatalf("Run(%v) = %d, want 0 (stderr: %q)", args, code, stderr.String())
+			}
+			if got := strings.Contains(stdout.String(), description); got != tc.wantFull {
+				t.Errorf("Run(%v) shows the description in full = %v, want %v", args, got, tc.wantFull)
+			}
+
+			got := runList(t, flags...)
+			if len(got.Entries) != 1 || got.Entries[0].Description == nil || *got.Entries[0].Description != description {
+				t.Errorf("JSON list %v want the entry with its description in full, got %+v", flags, got.Entries)
 			}
 		})
 	}

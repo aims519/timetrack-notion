@@ -80,8 +80,8 @@ func newEntryListCmd(a *app) *cobra.Command {
 	listCmd.Flags().BoolVar(&ela.unattached, "unattached", false, "filter only entries that are not attached to a task")
 	listCmd.Flags().BoolVar(&ela.unsynced, "unsynced", false, "filter only entries that have not been successfully synced to Notion")
 	listCmd.Flags().IntVar(&ela.limit, "limit", store.NoLimit, "optionally limit the number of results")
-	listCmd.Flags().StringVar(&ela.since, "since", "", "returns entries with a start time >= --since: can be today in HH:MM format or RFC3339 (YYYY-MM-DDTHH:mm:ss), cannot be in the future")
-	listCmd.Flags().StringVar(&ela.until, "until", "", "returns entries with a start time <= --until: can be today in HH:MM format or RFC3339 (YYYY-MM-DDTHH:mm:ss), cannot be in the future")
+	listCmd.Flags().StringVar(&ela.since, "since", "", "returns entries with a start time >= YYYY-MM-DD")
+	listCmd.Flags().StringVar(&ela.until, "until", "", "returns entries with a start time <= YYYY-MM-DD")
 
 	return listCmd
 }

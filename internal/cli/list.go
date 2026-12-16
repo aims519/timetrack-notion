@@ -44,7 +44,8 @@ func newEntryListCmd(a *app) *cobra.Command {
 				return err
 			}
 
-			nowLocal := time.Now().UTC().In(loc)
+			nowUTC := time.Now().UTC()
+			nowLocal := nowUTC.In(loc)
 			startUTC, endUTC, err := validateEntryListArgs(ela, nowLocal, loc)
 			if err != nil {
 				return err
@@ -55,11 +56,28 @@ func newEntryListCmd(a *app) *cobra.Command {
 				EndUTC:     endUTC,
 				Unattached: ela.unattached,
 				Unsynced:   ela.unsynced,
-				Limit:      ela.limit,
 			}
-			entries, truncated, err := a.db.ListEntries(cmd.Context(), store.DefaultContextID, listArgs)
+			entries, err := a.db.ListEntries(cmd.Context(), store.DefaultContextID, listArgs)
 			if err != nil {
 				return err
+			}
+
+			// Calculate the total_minutes here and then apply any --limit
+			var totalMinutes int
+			for _, e := range entries {
+				// end should be now if the entry is not stopped
+				end := nowUTC
+				if e.EndUTC != nil {
+					end = *e.EndUTC
+				}
+
+				totalMinutes += timeparse.EntryMinutes(e.StartUTC, end)
+			}
+
+			var truncated bool
+			if ela.limit != store.NoLimit && len(entries) > ela.limit {
+				truncated = true // more rows exist but omitted
+				entries = entries[:ela.limit]
 			}
 
 			shortIDMap, err := buildShortIDMap(cmd.Context(), a.db)
@@ -72,7 +90,7 @@ func newEntryListCmd(a *app) *cobra.Command {
 				mappedEntries = append(mappedEntries, mapDBEntry(e, shortIDMap))
 			}
 
-			doc := output.NewListDoc(mappedEntries, 0, truncated, ela.wide, nil)
+			doc := output.NewListDoc(mappedEntries, totalMinutes, truncated, ela.wide, nil)
 
 			return output.Write(cmd.OutOrStdout(), cmd.ErrOrStderr(), *a.format, doc, loc)
 		},

@@ -20,10 +20,12 @@ type listOutput struct {
 	Entries []struct {
 		ID          string         `json:"id"`
 		End         *string        `json:"end"`
+		Minutes     *int           `json:"minutes"`
 		Description *string        `json:"description"`
 		Task        *taskRefOutput `json:"task"`
 	} `json:"entries"`
-	Truncated bool `json:"truncated"`
+	TotalMinutes int  `json:"total_minutes"`
+	Truncated    bool `json:"truncated"`
 }
 
 func runList(t *testing.T, flags ...string) listOutput {
@@ -46,8 +48,8 @@ func TestRun_List_EmptyDatabase(t *testing.T) {
 	t.Setenv("TT_TIMEZONE", "UTC")
 
 	// A JSON null would leave Entries nil
-	if got := runList(t); got.Entries == nil || len(got.Entries) != 0 {
-		t.Errorf("entries want an empty array, got %v", got.Entries)
+	if got := runList(t); got.Entries == nil || len(got.Entries) != 0 || got.TotalMinutes != 0 {
+		t.Errorf("want an empty entries array and 0 minutes, got %+v", got)
 	}
 }
 
@@ -117,9 +119,9 @@ func TestRun_List_TodayInLocalZone(t *testing.T) {
 	}
 }
 
-// Each flag reaches the store, alone and together. Which entries a filter matches, and when a
-// limit truncates, are covered by the store tests
-func TestRun_List_Flags(t *testing.T) {
+// Each filter reaches the store, alone and together. Which entries a filter matches is covered by
+// the store tests
+func TestRun_List_Filters(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	t.Setenv("TT_DB", dbPath)
 	t.Setenv("TT_TIMEZONE", "UTC")
@@ -150,18 +152,14 @@ func TestRun_List_Flags(t *testing.T) {
 	run("start", "unattached")
 
 	tests := []struct {
-		name          string
-		flags         []string
-		want          []string
-		wantTruncated bool
+		name  string
+		flags []string
+		want  []string
 	}{
 		{name: "no_flags", want: []string{"synced", "pending", "unattached"}},
 		{name: "unattached", flags: []string{"--unattached"}, want: []string{"unattached"}},
 		{name: "unsynced", flags: []string{"--unsynced"}, want: []string{"pending", "unattached"}},
 		{name: "both", flags: []string{"--unattached", "--unsynced"}, want: []string{"unattached"}},
-		{name: "limit", flags: []string{"--limit", "2"}, want: []string{"synced", "pending"}, wantTruncated: true},
-		{name: "limit_same_as_matching", flags: []string{"--limit", "3"}, want: []string{"synced", "pending", "unattached"}},
-		{name: "limit_with_filter", flags: []string{"--unsynced", "--limit", "1"}, want: []string{"pending"}, wantTruncated: true},
 	}
 
 	for _, tc := range tests {
@@ -182,10 +180,119 @@ func TestRun_List_Flags(t *testing.T) {
 			if !slices.Equal(descriptions, tc.want) {
 				t.Errorf("list %v want %v, got %v", tc.flags, tc.want, descriptions)
 			}
+		})
+	}
+}
+
+// seedPastEntries records stopped entries on 1 January, plus one on the 2nd. Each entry's minutes
+// come from its start and end cut to the minute (§5), which the comments work out
+func seedPastEntries(t *testing.T, dbPath string) {
+	t.Helper()
+	seedAttachTask(t, dbPath)
+
+	for _, args := range [][]string{
+		{"start", "half hour", "--at", "2026-01-01T09:00:00Z"}, // 30
+		{"stop", "--at", "2026-01-01T09:30:00Z"},
+		{"start", "20 seconds", "--at", "2026-01-01T10:01:50Z"}, // 1, as it crosses a minute
+		{"stop", "--at", "2026-01-01T10:02:10Z"},
+		{"start", "59 seconds", "--at", "2026-01-01T11:00:00Z"}, // 0, as it doesn't
+		{"stop", "--at", "2026-01-01T11:00:59Z"},
+		{"start", "attached", "--task", attachTaskID, "--at", "2026-01-01T12:00:00Z"}, // 75
+		{"stop", "--at", "2026-01-01T13:15:00Z"},
+		{"start", "next day", "--at", "2026-01-02T09:00:00Z"}, // 20
+		{"stop", "--at", "2026-01-02T09:20:00Z"},
+	} {
+		if code, _, stderr := runTT(t, args...); code != 0 {
+			t.Fatalf("%v = %d, want 0 (stderr: %q)", args, code, stderr)
+		}
+	}
+}
+
+// --limit keeps the earliest entries, and truncated says whether any more matched. The total covers
+// every matching entry, so it's the same with or without a limit (§8)
+func TestRun_List_LimitAndTotal(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	t.Setenv("TT_DB", dbPath)
+	t.Setenv("TT_TIMEZONE", "UTC")
+	seedPastEntries(t, dbPath)
+
+	firstDay := []string{"--since", "2026-01-01", "--until", "2026-01-01"}
+	all := []string{"half hour", "20 seconds", "59 seconds", "attached"}
+
+	tests := []struct {
+		name          string
+		flags         []string
+		want          []string
+		wantTotal     int
+		wantTruncated bool
+	}{
+		{"no_limit", nil, all, 106, false},
+		{"one", []string{"--limit", "1"}, all[:1], 106, true},
+		{"two_fewer_than_matching", []string{"--limit", "2"}, all[:2], 106, true},
+		{"one_fewer_than_matching", []string{"--limit", "3"}, all[:3], 106, true},
+		// Exactly as many as match isn't truncated: there's nothing more to see
+		{"same_as_matching", []string{"--limit", "4"}, all, 106, false},
+		{"more_than_matching", []string{"--limit", "50"}, all, 106, false},
+
+		// Entries a filter leaves out count towards neither the limit nor the total
+		{"filtered", []string{"--unattached"}, all[:3], 31, false},
+		{"filtered_truncated", []string{"--unattached", "--limit", "1"}, all[:1], 31, true},
+		{"filtered_same_as_matching", []string{"--unattached", "--limit", "3"}, all[:3], 31, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := append(slices.Clone(firstDay), tc.flags...)
+			got := runList(t, flags...)
+
+			var descriptions []string
+			for _, e := range got.Entries {
+				if e.Description == nil {
+					t.Fatalf("entry %s has no description", e.ID)
+				}
+				descriptions = append(descriptions, *e.Description)
+			}
+			if !slices.Equal(descriptions, tc.want) {
+				t.Errorf("list %v want %q, got %q", flags, tc.want, descriptions)
+			}
 			if got.Truncated != tc.wantTruncated {
-				t.Errorf("list %v truncated want %v, got %v", tc.flags, tc.wantTruncated, got.Truncated)
+				t.Errorf("list %v truncated want %v, got %v", flags, tc.wantTruncated, got.Truncated)
+			}
+			if got.TotalMinutes != tc.wantTotal {
+				t.Errorf("list %v total_minutes want %d, got %d", flags, tc.wantTotal, got.TotalMinutes)
 			}
 		})
+	}
+}
+
+// A running entry counts towards the total up to now, though its own minutes are null (§8)
+func TestRun_List_Total_RunningEntry(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	t.Setenv("TT_DB", dbPath)
+	t.Setenv("TT_TIMEZONE", "UTC")
+	seedPastEntries(t, dbPath)
+
+	if code, _, stderr := runTT(t, "start", "running", "--ago", "30m"); code != 0 {
+		t.Fatalf("start = %d, want 0 (stderr: %q)", code, stderr)
+	}
+
+	// --since an earlier day, so the running entry is listed even if it started before midnight.
+	// The stopped entries add up to 126. The running one is 30, or 31 if the minute has changed
+	const want = 126 + 30
+
+	for _, flags := range [][]string{{"--since", "2026-01-01"}, {"--since", "2026-01-01", "--limit", "1"}} {
+		got := runList(t, flags...)
+		if got.TotalMinutes != want && got.TotalMinutes != want+1 {
+			t.Errorf("list %v total_minutes want %d or %d, got %d", flags, want, want+1, got.TotalMinutes)
+		}
+	}
+
+	got := runList(t, "--since", "2026-01-01")
+	if len(got.Entries) != 6 {
+		t.Fatalf("entries want 6, got %d", len(got.Entries))
+	}
+	if running := got.Entries[5]; running.Minutes != nil {
+		t.Errorf("running entry's minutes want null, got %d", *running.Minutes)
 	}
 }
 

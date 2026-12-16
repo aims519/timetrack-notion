@@ -516,7 +516,7 @@ func TestListEntries_Selection(t *testing.T) {
 			tc.entry.id = entryA1
 			insertAttachEntries(t, st, []attachEntry{tc.entry})
 
-			got, _, err := st.ListEntries(t.Context(), testContextID, ListEntryArgs{StartUTC: listStart})
+			got, err := st.ListEntries(t.Context(), testContextID, ListEntryArgs{StartUTC: listStart})
 			if err != nil {
 				t.Fatalf("ListEntries() error = %v, want nil", err)
 			}
@@ -566,63 +566,13 @@ func TestListEntries_Filters(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.args.StartUTC = listStart
 
-			got, _, err := st.ListEntries(t.Context(), testContextID, tc.args)
+			got, err := st.ListEntries(t.Context(), testContextID, tc.args)
 			if err != nil {
 				t.Fatalf("ListEntries() error = %v, want nil", err)
 			}
 
 			if ids := entryIDs(got); !slices.Equal(ids, tc.want) {
 				t.Errorf("ListEntries() ids = %v, want %v", ids, tc.want)
-			}
-		})
-	}
-}
-
-// The limit keeps the earliest entries, and truncated says whether any more matched (§8)
-func TestListEntries_Limit(t *testing.T) {
-	st := openSyncTestStore(t)
-	insertAttachEntries(t, st, []attachEntry{
-		{id: "third", start: "2026-11-10T11:00:00.000000000Z", end: "2026-11-10T11:30:00.000000000Z", taskID: syncTaskID, syncState: "pending"},
-		{id: "first", start: "2026-11-10T09:00:00.000000000Z", end: "2026-11-10T09:30:00.000000000Z", taskID: syncTaskID, syncState: "synced"},
-		{id: "second", start: "2026-11-10T10:00:00.000000000Z", end: "2026-11-10T10:30:00.000000000Z"},
-
-		// Never listed, so these must not use up the limit or count as truncated
-		{id: "deleted", start: "2026-11-10T08:00:00.000000000Z", end: "2026-11-10T08:30:00.000000000Z", deletedAt: "2026-11-10T16:00:00.000000000Z"},
-		{id: "day_before", start: "2026-11-09T09:00:00.000000000Z", end: "2026-11-09T09:30:00.000000000Z"},
-	})
-
-	tests := []struct {
-		name          string
-		args          ListEntryArgs
-		want          []string
-		wantTruncated bool
-	}{
-		{"no_limit", ListEntryArgs{Limit: NoLimit}, []string{"first", "second", "third"}, false},
-		{"one", ListEntryArgs{Limit: 1}, []string{"first"}, true},
-		{"one_fewer_than_matching", ListEntryArgs{Limit: 2}, []string{"first", "second"}, true},
-		{"same_as_matching", ListEntryArgs{Limit: 3}, []string{"first", "second", "third"}, false},
-		{"more_than_matching", ListEntryArgs{Limit: 50}, []string{"first", "second", "third"}, false},
-
-		// With a filter, only the entries it matches count towards the limit
-		{"unsynced_truncated", ListEntryArgs{Unsynced: true, Limit: 1}, []string{"second"}, true},
-		{"unsynced_same_as_matching", ListEntryArgs{Unsynced: true, Limit: 2}, []string{"second", "third"}, false},
-		{"unattached_same_as_matching", ListEntryArgs{Unattached: true, Limit: 1}, []string{"second"}, false},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			tc.args.StartUTC = listStart
-
-			got, truncated, err := st.ListEntries(t.Context(), testContextID, tc.args)
-			if err != nil {
-				t.Fatalf("ListEntries() error = %v, want nil", err)
-			}
-
-			if ids := entryIDs(got); !slices.Equal(ids, tc.want) {
-				t.Errorf("ListEntries() ids = %v, want %v", ids, tc.want)
-			}
-			if truncated != tc.wantTruncated {
-				t.Errorf("ListEntries() truncated = %v, want %v", truncated, tc.wantTruncated)
 			}
 		})
 	}
@@ -643,36 +593,28 @@ func TestListEntries_Range(t *testing.T) {
 	secondStart := time.Date(2026, 11, 11, 9, 0, 0, 0, time.UTC)
 
 	tests := []struct {
-		name          string
-		args          ListEntryArgs
-		want          []string
-		wantTruncated bool
+		name string
+		args ListEntryArgs
+		want []string
 	}{
-		{"no_end", ListEntryArgs{StartUTC: listStart}, []string{"first", "long", "second", "running"}, false},
-		{"end_on_a_start", ListEntryArgs{StartUTC: listStart, EndUTC: &secondStart}, []string{"first", "long", "second"}, false},
-		{"end_just_before_a_start", ListEntryArgs{StartUTC: listStart, EndUTC: ptr(secondStart.Add(-time.Millisecond))}, []string{"first", "long"}, false},
-		{"start_and_end_equal", ListEntryArgs{StartUTC: secondStart, EndUTC: &secondStart}, []string{"second"}, false},
+		{"no_end", ListEntryArgs{StartUTC: listStart}, []string{"first", "long", "second", "running"}},
+		{"end_on_a_start", ListEntryArgs{StartUTC: listStart, EndUTC: &secondStart}, []string{"first", "long", "second"}},
+		{"end_just_before_a_start", ListEntryArgs{StartUTC: listStart, EndUTC: ptr(secondStart.Add(-time.Millisecond))}, []string{"first", "long"}},
+		{"start_and_end_equal", ListEntryArgs{StartUTC: secondStart, EndUTC: &secondStart}, []string{"second"}},
 		// The long entry covers this whole range but started before it
-		{"nothing_started", ListEntryArgs{StartUTC: secondStart.Add(time.Hour), EndUTC: ptr(secondStart.Add(2 * time.Hour))}, nil, false},
-		{"with_filters", ListEntryArgs{StartUTC: listStart, EndUTC: &secondStart, Unsynced: true}, []string{"long", "second"}, false},
-
-		// Entries after the end don't match, so they never make the list truncated
-		{"with_limit", ListEntryArgs{StartUTC: listStart, EndUTC: &secondStart, Limit: 3}, []string{"first", "long", "second"}, false},
-		{"with_limit_truncated", ListEntryArgs{StartUTC: listStart, EndUTC: &secondStart, Limit: 2}, []string{"first", "long"}, true},
+		{"nothing_started", ListEntryArgs{StartUTC: secondStart.Add(time.Hour), EndUTC: ptr(secondStart.Add(2 * time.Hour))}, nil},
+		{"with_filters", ListEntryArgs{StartUTC: listStart, EndUTC: &secondStart, Unsynced: true}, []string{"long", "second"}},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, truncated, err := st.ListEntries(t.Context(), testContextID, tc.args)
+			got, err := st.ListEntries(t.Context(), testContextID, tc.args)
 			if err != nil {
 				t.Fatalf("ListEntries() error = %v, want nil", err)
 			}
 
 			if ids := entryIDs(got); !slices.Equal(ids, tc.want) {
 				t.Errorf("ListEntries() ids = %v, want %v", ids, tc.want)
-			}
-			if truncated != tc.wantTruncated {
-				t.Errorf("ListEntries() truncated = %v, want %v", truncated, tc.wantTruncated)
 			}
 		})
 	}
@@ -687,7 +629,7 @@ func TestListEntries_StartOrder(t *testing.T) {
 		{id: entryA2, start: "2026-11-10T10:00:00.000000000Z", end: "2026-11-10T10:30:00.000000000Z"},
 	})
 
-	got, _, err := st.ListEntries(t.Context(), testContextID, ListEntryArgs{StartUTC: listStart})
+	got, err := st.ListEntries(t.Context(), testContextID, ListEntryArgs{StartUTC: listStart})
 	if err != nil {
 		t.Fatalf("ListEntries() error = %v, want nil", err)
 	}
@@ -714,7 +656,7 @@ func TestListEntries_OtherContext(t *testing.T) {
 		t.Fatalf("insert entry in other context failed: %v", err)
 	}
 
-	got, _, err := st.ListEntries(t.Context(), testContextID, ListEntryArgs{StartUTC: listStart})
+	got, err := st.ListEntries(t.Context(), testContextID, ListEntryArgs{StartUTC: listStart})
 	if err != nil {
 		t.Fatalf("ListEntries() error = %v, want nil", err)
 	}

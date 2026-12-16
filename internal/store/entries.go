@@ -106,18 +106,10 @@ type ListEntryArgs struct {
 	EndUTC     *time.Time
 	Unattached bool
 	Unsynced   bool
-	Limit      int
 }
 
 // ListEntries returns a list of local time entries filtered by their start time
-func (s *Store) ListEntries(ctx context.Context, contextID string, args ListEntryArgs) (entries []Entry, truncated bool, err error) {
-	var queryLimit int
-	if args.Limit == NoLimit {
-		queryLimit = -1
-	} else {
-		queryLimit = args.Limit + 1
-	}
-
+func (s *Store) ListEntries(ctx context.Context, contextID string, args ListEntryArgs) (entries []Entry, err error) {
 	startUTCStr := ToDBString(args.StartUTC)
 	var endUTCStr *string
 	if args.EndUTC != nil {
@@ -141,36 +133,30 @@ func (s *Store) ListEntries(ctx context.Context, contextID string, args ListEntr
 		LEFT JOIN tasks ON entries.task_page_id = tasks.page_id
 			AND tasks.context_id = entries.context_id
 		WHERE entries.start_utc >= ?2
-		AND (?6 IS NULL OR entries.start_utc <= ?6)
+		AND (?5 IS NULL OR entries.start_utc <= ?5)
 		AND entries.context_id = ?1
 		AND entries.deleted_at IS NULL
 		AND (?3 = 0 OR entries.task_page_id IS NULL)
 		AND (?4 = 0 OR entries.sync_state <> 'synced')
 		ORDER BY entries.start_utc
-		LIMIT ?5
-	`, contextID, startUTCStr, args.Unattached, args.Unsynced, queryLimit, endUTCStr)
+	`, contextID, startUTCStr, args.Unattached, args.Unsynced, endUTCStr)
 	if err != nil {
-		return nil, false, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries: " + err.Error(), Cause: err, Details: map[string]any{"path": s.dbPath}}
+		return nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries: " + err.Error(), Cause: err, Details: map[string]any{"path": s.dbPath}}
 	}
 	defer func() { _ = rows.Close() }()
 
 	var results []Entry
 	for rows.Next() {
-		if args.Limit != NoLimit && len(results) == args.Limit {
-			truncated = true // more rows exist but omitted
-			break
-		}
-
 		e, err := scanEntry(rows)
 		if err != nil {
-			return nil, truncated, err
+			return nil, err
 		}
 		results = append(results, e)
 	}
 
 	if err := rows.Err(); err != nil {
-		return nil, truncated, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries", Cause: err, Details: map[string]any{"path": s.dbPath}}
+		return nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries", Cause: err, Details: map[string]any{"path": s.dbPath}}
 	}
 
-	return results, truncated, nil
+	return results, nil
 }

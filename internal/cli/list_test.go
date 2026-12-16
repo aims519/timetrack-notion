@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -185,17 +186,149 @@ func TestRun_List_Flags(t *testing.T) {
 	}
 }
 
+// The flags reach the store as the range to list. Entries are in the past, so none would be listed
+// by default
+func TestRun_List_Range(t *testing.T) {
+	t.Setenv("TT_DB", filepath.Join(t.TempDir(), "test.db"))
+	t.Setenv("TT_TIMEZONE", "UTC")
+
+	for _, day := range []string{"2026-01-01", "2026-01-02", "2026-01-03"} {
+		steps := [][]string{
+			{"start", day, "--at", day + "T09:00:00Z"},
+			{"stop", "--at", day + "T10:00:00Z"},
+		}
+		for _, args := range steps {
+			if code, _, stderr := runTT(t, args...); code != 0 {
+				t.Fatalf("%v = %d, want 0 (stderr: %q)", args, code, stderr)
+			}
+		}
+	}
+
+	tests := []struct {
+		name  string
+		flags []string
+		want  []string
+	}{
+		{"no_flags", nil, nil},
+		{"since", []string{"--since", "2026-01-02T00:00:00Z"}, []string{"2026-01-02", "2026-01-03"}},
+		{"since_and_until", []string{"--since", "2026-01-01T00:00:00Z", "--until", "2026-01-02T12:00:00Z"}, []string{"2026-01-01", "2026-01-02"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runList(t, tc.flags...)
+
+			var descriptions []string
+			for _, e := range got.Entries {
+				if e.Description == nil {
+					t.Fatalf("entry %s has no description", e.ID)
+				}
+				descriptions = append(descriptions, *e.Description)
+			}
+			if !slices.Equal(descriptions, tc.want) {
+				t.Errorf("list %v want %v, got %v", tc.flags, tc.want, descriptions)
+			}
+		})
+	}
+}
+
+func TestValidateEntryListArgs_Success(t *testing.T) {
+	loc, err := time.LoadLocation("Europe/London")
+	if err != nil {
+		t.Fatalf("LoadLocation(): %v", err)
+	}
+
+	summer := time.Date(2026, 7, 10, 12, 0, 0, 0, loc) // 11:00 UTC
+
+	tests := []struct {
+		name      string
+		args      entryListArgs
+		now       time.Time
+		wantStart string
+		wantEnd   string // empty for no end
+	}{
+		{"defaults_to_today", entryListArgs{}, summer, "2026-07-09T23:00:00Z", ""},
+		{"since", entryListArgs{since: "2026-07-01T09:00:00Z"}, summer, "2026-07-01T09:00:00Z", ""},
+		{"since_offset", entryListArgs{since: "2026-07-01T09:00:00+02:00"}, summer, "2026-07-01T07:00:00Z", ""},
+		{"since_hhmm_is_local", entryListArgs{since: "09:00"}, summer, "2026-07-10T08:00:00Z", ""},
+		{"until_starts_from_today", entryListArgs{until: "10:30"}, summer, "2026-07-09T23:00:00Z", "2026-07-10T09:30:00Z"},
+		{"since_and_until", entryListArgs{since: "2026-07-01T09:00:00Z", until: "2026-07-02T09:00:00Z"}, summer, "2026-07-01T09:00:00Z", "2026-07-02T09:00:00Z"},
+		{"since_and_until_equal", entryListArgs{since: "09:00", until: "09:00"}, summer, "2026-07-10T08:00:00Z", "2026-07-10T08:00:00Z"},
+		{"until_now", entryListArgs{until: "12:00"}, summer, "2026-07-09T23:00:00Z", "2026-07-10T11:00:00Z"},
+
+		// On a day the clocks change, midnight has a different offset from the afternoon (§3.1)
+		{"today_clocks_go_forward", entryListArgs{}, time.Date(2026, 3, 29, 15, 0, 0, 0, loc), "2026-03-29T00:00:00Z", ""},
+		{"today_clocks_go_back", entryListArgs{}, time.Date(2026, 10, 25, 15, 0, 0, 0, loc), "2026-10-24T23:00:00Z", ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			start, end, err := validateEntryListArgs(tc.args, tc.now, loc)
+			if err != nil {
+				t.Fatalf("validateEntryListArgs(%+v) error = %v, want nil", tc.args, err)
+			}
+
+			if got := start.Format(time.RFC3339); got != tc.wantStart {
+				t.Errorf("start want %s, got %s", tc.wantStart, got)
+			}
+
+			var gotEnd string
+			if end != nil {
+				gotEnd = end.Format(time.RFC3339)
+			}
+			if gotEnd != tc.wantEnd {
+				t.Errorf("end want %q, got %q", tc.wantEnd, gotEnd)
+			}
+		})
+	}
+}
+
+func TestValidateEntryListArgs_Error(t *testing.T) {
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name     string
+		args     entryListArgs
+		wantCode clierr.ErrorCode
+	}{
+		{"since_malformed", entryListArgs{since: "yesterday"}, clierr.InvalidTime},
+		{"until_malformed", entryListArgs{until: "yesterday"}, clierr.InvalidTime},
+		{"since_in_future", entryListArgs{since: "12:01"}, clierr.InvalidTime},
+		{"until_in_future", entryListArgs{until: "12:01"}, clierr.InvalidTime},
+		{"until_before_since", entryListArgs{since: "10:00", until: "09:59"}, clierr.Usage},
+		// With no --since the list starts today, so an earlier --until can't match anything
+		{"until_before_today", entryListArgs{until: "2026-07-09T23:59:59Z"}, clierr.Usage},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := validateEntryListArgs(tc.args, now, time.UTC)
+
+			var cliErr *clierr.Error
+			if !errors.As(err, &cliErr) {
+				t.Fatalf("validateEntryListArgs(%+v) error = %v, want *clierr.Error", tc.args, err)
+			}
+			if cliErr.Code != tc.wantCode {
+				t.Errorf("error code want %q, got %q", tc.wantCode, cliErr.Code)
+			}
+		})
+	}
+}
+
 func TestRun_List_Errors(t *testing.T) {
 	tests := []struct {
-		name string
-		args []string
+		name     string
+		args     []string
+		wantCode clierr.ErrorCode
 	}{
-		{"extra_argument", []string{"list", "everything"}},
+		{"extra_argument", []string{"list", "everything"}, clierr.Usage},
 		// --output json comes first because flags after a bad one aren't parsed
-		{"limit_not_a_number", []string{"--output", "json", "list", "--limit", "ten"}},
+		{"limit_not_a_number", []string{"--output", "json", "list", "--limit", "ten"}, clierr.Usage},
 		// --limit must be at least 1 (DESIGN.md §8)
-		{"limit_zero", []string{"list", "--limit", "0"}},
-		{"limit_negative", []string{"list", "--limit", "-1"}},
+		{"limit_zero", []string{"list", "--limit", "0"}, clierr.Usage},
+		{"limit_negative", []string{"list", "--limit", "-1"}, clierr.Usage},
+		{"since_malformed", []string{"list", "--since", "yesterday"}, clierr.InvalidTime},
+		{"until_before_since", []string{"list", "--since", "2026-01-02T00:00:00Z", "--until", "2026-01-01T00:00:00Z"}, clierr.Usage},
 	}
 
 	for _, tc := range tests {
@@ -219,8 +352,8 @@ func TestRun_List_Errors(t *testing.T) {
 			if err := json.Unmarshal(stderr, &doc); err != nil {
 				t.Fatalf("unable to decode error document %q: %v", stderr, err)
 			}
-			if doc.Error.Code != string(clierr.Usage) {
-				t.Errorf("error code want %q, got %q", clierr.Usage, doc.Error.Code)
+			if doc.Error.Code != string(tc.wantCode) {
+				t.Errorf("error code want %q, got %q", tc.wantCode, doc.Error.Code)
 			}
 		})
 	}

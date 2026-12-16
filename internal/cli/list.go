@@ -15,6 +15,8 @@ type entryListArgs struct {
 	unattached bool
 	unsynced   bool
 	limit      int
+	since      string
+	until      string
 }
 
 // newEntryListCmd builds and returns the tt list command with associated flags
@@ -42,11 +44,14 @@ func newEntryListCmd(a *app) *cobra.Command {
 			}
 
 			nowLocal := time.Now().UTC().In(loc)
-			year, month, day := nowLocal.Date()
-			todayStartUTC := time.Date(year, month, day, 0, 0, 0, 0, loc).UTC()
+			startUTC, endUTC, err := validateEntryListArgs(ela, nowLocal, loc)
+			if err != nil {
+				return err
+			}
 
 			listArgs := store.ListEntryArgs{
-				StartUTC:   todayStartUTC,
+				StartUTC:   startUTC,
+				EndUTC:     endUTC,
 				Unattached: ela.unattached,
 				Unsynced:   ela.unsynced,
 				Limit:      ela.limit,
@@ -75,6 +80,38 @@ func newEntryListCmd(a *app) *cobra.Command {
 	listCmd.Flags().BoolVar(&ela.unattached, "unattached", false, "filter only entries that are not attached to a task")
 	listCmd.Flags().BoolVar(&ela.unsynced, "unsynced", false, "filter only entries that have not been successfully synced to Notion")
 	listCmd.Flags().IntVar(&ela.limit, "limit", store.NoLimit, "optionally limit the number of results")
+	listCmd.Flags().StringVar(&ela.since, "since", "", "returns entries with a start time >= --since: can be today in HH:MM format or RFC3339 (YYYY-MM-DDTHH:mm:ss), cannot be in the future")
+	listCmd.Flags().StringVar(&ela.until, "until", "", "returns entries with a start time <= --until: can be today in HH:MM format or RFC3339 (YYYY-MM-DDTHH:mm:ss), cannot be in the future")
 
 	return listCmd
+}
+
+// validateEntryListArgs checks for invalid combinations of flags, required flags that are missing,
+// or flags with malformed values. Returns the UTC start and end times to be used in the store query.
+func validateEntryListArgs(ela entryListArgs, now time.Time, loc *time.Location) (startUTC time.Time, endUTC *time.Time, err error) {
+	if ela.since != "" {
+		startUTC, err = timeparse.Parse(ela.since, now, loc)
+		if err != nil {
+			return startUTC, nil, err
+		}
+	} else {
+		// default to start of today if not since date provided
+		year, month, day := now.Date()
+		startUTC = time.Date(year, month, day, 0, 0, 0, 0, loc).UTC()
+	}
+
+	if ela.until != "" {
+		endTime, err := timeparse.Parse(ela.until, now, loc)
+		if err != nil {
+			return startUTC, nil, err
+		}
+
+		endUTC = &endTime
+
+		if endUTC.Before(startUTC) {
+			return startUTC, nil, &clierr.Error{Code: clierr.Usage, Message: "--until time cannot be before the start time (--since or start of current day)"}
+		}
+	}
+
+	return startUTC, endUTC, nil
 }

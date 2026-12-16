@@ -628,6 +628,56 @@ func TestListEntries_Limit(t *testing.T) {
 	}
 }
 
+// Both ends of the range are included, and it's when an entry started that counts, not when it
+// ended (§3.2)
+func TestListEntries_Range(t *testing.T) {
+	st := openSyncTestStore(t)
+	insertAttachEntries(t, st, []attachEntry{
+		{id: "first", start: "2026-11-10T09:00:00.000000000Z", end: "2026-11-10T09:30:00.000000000Z", taskID: syncTaskID, syncState: "synced"},
+		// Still going when the second entry starts, and for days after
+		{id: "long", start: "2026-11-10T10:00:00.000000000Z", end: "2026-11-13T10:00:00.000000000Z"},
+		{id: "second", start: "2026-11-11T09:00:00.000000000Z", end: "2026-11-11T09:30:00.000000000Z", taskID: syncTaskID, syncState: "pending"},
+		{id: "running", start: "2026-11-12T09:00:00.000000000Z"},
+	})
+
+	secondStart := time.Date(2026, 11, 11, 9, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name          string
+		args          ListEntryArgs
+		want          []string
+		wantTruncated bool
+	}{
+		{"no_end", ListEntryArgs{StartUTC: listStart}, []string{"first", "long", "second", "running"}, false},
+		{"end_on_a_start", ListEntryArgs{StartUTC: listStart, EndUTC: &secondStart}, []string{"first", "long", "second"}, false},
+		{"end_just_before_a_start", ListEntryArgs{StartUTC: listStart, EndUTC: ptr(secondStart.Add(-time.Millisecond))}, []string{"first", "long"}, false},
+		{"start_and_end_equal", ListEntryArgs{StartUTC: secondStart, EndUTC: &secondStart}, []string{"second"}, false},
+		// The long entry covers this whole range but started before it
+		{"nothing_started", ListEntryArgs{StartUTC: secondStart.Add(time.Hour), EndUTC: ptr(secondStart.Add(2 * time.Hour))}, nil, false},
+		{"with_filters", ListEntryArgs{StartUTC: listStart, EndUTC: &secondStart, Unsynced: true}, []string{"long", "second"}, false},
+
+		// Entries after the end don't match, so they never make the list truncated
+		{"with_limit", ListEntryArgs{StartUTC: listStart, EndUTC: &secondStart, Limit: 3}, []string{"first", "long", "second"}, false},
+		{"with_limit_truncated", ListEntryArgs{StartUTC: listStart, EndUTC: &secondStart, Limit: 2}, []string{"first", "long"}, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, truncated, err := st.ListEntries(t.Context(), testContextID, tc.args)
+			if err != nil {
+				t.Fatalf("ListEntries() error = %v, want nil", err)
+			}
+
+			if ids := entryIDs(got); !slices.Equal(ids, tc.want) {
+				t.Errorf("ListEntries() ids = %v, want %v", ids, tc.want)
+			}
+			if truncated != tc.wantTruncated {
+				t.Errorf("ListEntries() truncated = %v, want %v", truncated, tc.wantTruncated)
+			}
+		})
+	}
+}
+
 // Entries are listed in the order they started, not the order they were added (§8)
 func TestListEntries_StartOrder(t *testing.T) {
 	st := openSyncTestStore(t)

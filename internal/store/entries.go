@@ -120,6 +120,11 @@ func (s *Store) ListEntries(ctx context.Context, contextID string, args ListEntr
 	}
 
 	startUTCStr := ToDBString(args.StartUTC)
+	var endUTCStr *string
+	if args.EndUTC != nil {
+		endTime := ToDBString(*args.EndUTC)
+		endUTCStr = &endTime
+	}
 	rows, err := s.connectionPool.QueryContext(ctx, `
 		SELECT
 		entries.id,
@@ -137,13 +142,14 @@ func (s *Store) ListEntries(ctx context.Context, contextID string, args ListEntr
 		LEFT JOIN tasks ON entries.task_page_id = tasks.page_id
 			AND tasks.context_id = entries.context_id
 		WHERE entries.start_utc >= ?2
+		AND (?6 IS NULL OR entries.start_utc <= ?6)
 		AND entries.context_id = ?1
 		AND entries.deleted_at IS NULL
 		AND (?3 = 0 OR entries.task_page_id IS NULL)
 		AND (?4 = 0 OR entries.sync_state <> 'synced')
 		ORDER BY entries.start_utc
 		LIMIT ?5
-	`, contextID, startUTCStr, args.Unattached, args.Unsynced, queryLimit)
+	`, contextID, startUTCStr, args.Unattached, args.Unsynced, queryLimit, endUTCStr)
 	if err != nil {
 		return nil, false, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries: " + err.Error(), Cause: err, Details: map[string]any{"path": s.dbPath}}
 	}

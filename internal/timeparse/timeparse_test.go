@@ -162,6 +162,104 @@ func TestParseAgo_Invalid(t *testing.T) {
 	}
 }
 
+func TestParseDate_Valid(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string // midnight in London, in UTC
+	}{
+		{name: "gmt", input: "2026-01-05", want: "2026-01-05T00:00:00Z"},
+		{name: "bst", input: "2026-07-01", want: "2026-06-30T23:00:00Z"},
+		{name: "leap_day", input: "2028-02-29", want: "2028-02-29T00:00:00Z"},
+		// The clocks change at 01:00 UTC, so each day starts with the old offset
+		{name: "clocks_go_forward", input: "2026-03-29", want: "2026-03-29T00:00:00Z"},
+		{name: "clocks_go_back", input: "2026-10-25", want: "2026-10-24T23:00:00Z"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ti, err := ParseDate(tc.input, londonTZ(t), false)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if ti.Location() != time.UTC {
+				t.Errorf("got location %v, want UTC", ti.Location())
+			}
+
+			if got := ti.Format(time.RFC3339); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// With includeFullDay the result is the day's last moment, so it's always before the next midnight.
+// Entries start at any fraction of a second, so it must be within a millisecond of it
+func TestParseDate_IncludeFullDay(t *testing.T) {
+	tests := []struct {
+		name         string
+		input        string
+		nextMidnight string // in London, in UTC
+	}{
+		{name: "gmt", input: "2026-01-05", nextMidnight: "2026-01-06T00:00:00Z"},
+		{name: "bst", input: "2026-07-01", nextMidnight: "2026-07-01T23:00:00Z"},
+		{name: "end_of_year", input: "2026-12-31", nextMidnight: "2027-01-01T00:00:00Z"},
+		{name: "clocks_go_forward_23_hours", input: "2026-03-29", nextMidnight: "2026-03-29T23:00:00Z"},
+		{name: "clocks_go_back_25_hours", input: "2026-10-25", nextMidnight: "2026-10-26T00:00:00Z"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			next, err := time.Parse(time.RFC3339, tc.nextMidnight)
+			if err != nil {
+				t.Fatalf("time.Parse(%q): %v", tc.nextMidnight, err)
+			}
+
+			ti, err := ParseDate(tc.input, londonTZ(t), true)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if ti.Location() != time.UTC {
+				t.Errorf("got location %v, want UTC", ti.Location())
+			}
+
+			if gap := next.Sub(ti); gap <= 0 || gap > time.Millisecond {
+				t.Errorf("got %s, want the last millisecond before %s", ti.Format(time.RFC3339Nano), tc.nextMidnight)
+			}
+		})
+	}
+}
+
+func TestParseDate_Error(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{name: "empty", input: ""},
+		{name: "junk", input: "yesterday"},
+		{name: "hhmm", input: "09:00"},
+		{name: "rfc3339", input: "2026-10-24T12:00:00Z"},
+		{name: "day_first", input: "24-10-2026"},
+		{name: "no_leading_zeros", input: "2026-1-5"},
+		{name: "no_such_day", input: "2026-02-30"},
+		{name: "not_a_leap_year", input: "2026-02-29"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseDate(tc.input, londonTZ(t), false)
+
+			var cliErr *clierr.Error
+			if !errors.As(err, &cliErr) {
+				t.Fatalf("want clierr.Error, got %v", err)
+			}
+
+			if cliErr.Code != clierr.InvalidTime {
+				t.Errorf("got %v, want %v", cliErr.Code, clierr.InvalidTime)
+			}
+		})
+	}
+}
+
 func TestParseDuration_Invalid(t *testing.T) {
 	tests := []struct {
 		name  string

@@ -186,16 +186,39 @@ func TestRun_List_Flags(t *testing.T) {
 	}
 }
 
-// The flags reach the store as the range to list. Entries are in the past, so none would be listed
-// by default
+// Both days are included in full, in the local zone (§3.2). Entries are in the past, so none would
+// be listed by default
 func TestRun_List_Range(t *testing.T) {
 	t.Setenv("TT_DB", filepath.Join(t.TempDir(), "test.db"))
-	t.Setenv("TT_TIMEZONE", "UTC")
+	t.Setenv("TT_TIMEZONE", "Europe/London")
 
-	for _, day := range []string{"2026-01-01", "2026-01-02", "2026-01-03"} {
+	entries := []struct {
+		description string
+		start       string
+	}{
+		// The clocks go forward on 30 March, which is 23 hours long
+		{"30 mar last hour", "2025-03-30T23:30:00+01:00"},
+		{"31 mar midnight", "2025-03-31T00:00:00+01:00"},
+		{"31 mar first hour", "2025-03-31T00:30:00+01:00"},
+
+		{"1 jul noon", "2025-07-01T12:00:00+01:00"},
+		{"2 jul midnight", "2025-07-02T00:00:00+01:00"},
+		{"2 jul last second", "2025-07-02T23:59:59+01:00"},
+		{"2 jul last moment", "2025-07-02T23:59:59.9+01:00"},
+		{"3 jul midnight", "2025-07-03T00:00:00+01:00"},
+
+		// The clocks go back on 26 October, which is 25 hours long
+		{"26 oct last hour", "2025-10-26T23:30:00Z"},
+		{"27 oct midnight", "2025-10-27T00:00:00Z"},
+	}
+	for _, e := range entries {
+		start, err := time.Parse(time.RFC3339, e.start)
+		if err != nil {
+			t.Fatalf("time.Parse(%q): %v", e.start, err)
+		}
 		steps := [][]string{
-			{"start", day, "--at", day + "T09:00:00Z"},
-			{"stop", "--at", day + "T10:00:00Z"},
+			{"start", e.description, "--at", e.start},
+			{"stop", "--at", start.Add(time.Minute).Format(time.RFC3339)},
 		}
 		for _, args := range steps {
 			if code, _, stderr := runTT(t, args...); code != 0 {
@@ -210,8 +233,11 @@ func TestRun_List_Range(t *testing.T) {
 		want  []string
 	}{
 		{"no_flags", nil, nil},
-		{"since", []string{"--since", "2026-01-02T00:00:00Z"}, []string{"2026-01-02", "2026-01-03"}},
-		{"since_and_until", []string{"--since", "2026-01-01T00:00:00Z", "--until", "2026-01-02T12:00:00Z"}, []string{"2026-01-01", "2026-01-02"}},
+		{"since", []string{"--since", "2025-10-26"}, []string{"26 oct last hour", "27 oct midnight"}},
+		{"since_and_until", []string{"--since", "2025-07-01", "--until", "2025-07-02"}, []string{"1 jul noon", "2 jul midnight", "2 jul last second", "2 jul last moment"}},
+		{"single_day", []string{"--since", "2025-07-02", "--until", "2025-07-02"}, []string{"2 jul midnight", "2 jul last second", "2 jul last moment"}},
+		{"clocks_go_forward", []string{"--since", "2025-03-30", "--until", "2025-03-30"}, []string{"30 mar last hour"}},
+		{"clocks_go_back", []string{"--since", "2025-10-26", "--until", "2025-10-26"}, []string{"26 oct last hour"}},
 	}
 
 	for _, tc := range tests {
@@ -226,39 +252,39 @@ func TestRun_List_Range(t *testing.T) {
 				descriptions = append(descriptions, *e.Description)
 			}
 			if !slices.Equal(descriptions, tc.want) {
-				t.Errorf("list %v want %v, got %v", tc.flags, tc.want, descriptions)
+				t.Errorf("list %v want %q, got %q", tc.flags, tc.want, descriptions)
 			}
 		})
 	}
 }
 
+// What the end includes is covered by TestRun_List_Range, so here it's only checked to be set
 func TestValidateEntryListArgs_Success(t *testing.T) {
 	loc, err := time.LoadLocation("Europe/London")
 	if err != nil {
 		t.Fatalf("LoadLocation(): %v", err)
 	}
 
-	summer := time.Date(2026, 7, 10, 12, 0, 0, 0, loc) // 11:00 UTC
+	summer := time.Date(2026, 7, 10, 12, 0, 0, 0, loc)
 
 	tests := []struct {
 		name      string
 		args      entryListArgs
 		now       time.Time
 		wantStart string
-		wantEnd   string // empty for no end
+		wantEnd   bool
 	}{
-		{"defaults_to_today", entryListArgs{}, summer, "2026-07-09T23:00:00Z", ""},
-		{"since", entryListArgs{since: "2026-07-01T09:00:00Z"}, summer, "2026-07-01T09:00:00Z", ""},
-		{"since_offset", entryListArgs{since: "2026-07-01T09:00:00+02:00"}, summer, "2026-07-01T07:00:00Z", ""},
-		{"since_hhmm_is_local", entryListArgs{since: "09:00"}, summer, "2026-07-10T08:00:00Z", ""},
-		{"until_starts_from_today", entryListArgs{until: "10:30"}, summer, "2026-07-09T23:00:00Z", "2026-07-10T09:30:00Z"},
-		{"since_and_until", entryListArgs{since: "2026-07-01T09:00:00Z", until: "2026-07-02T09:00:00Z"}, summer, "2026-07-01T09:00:00Z", "2026-07-02T09:00:00Z"},
-		{"since_and_until_equal", entryListArgs{since: "09:00", until: "09:00"}, summer, "2026-07-10T08:00:00Z", "2026-07-10T08:00:00Z"},
-		{"until_now", entryListArgs{until: "12:00"}, summer, "2026-07-09T23:00:00Z", "2026-07-10T11:00:00Z"},
+		{"defaults_to_today", entryListArgs{}, summer, "2026-07-09T23:00:00Z", false},
+		{"since", entryListArgs{since: "2026-07-01"}, summer, "2026-06-30T23:00:00Z", false},
+		// The offset is the one in force on that date, not today's
+		{"since_before_clocks_changed", entryListArgs{since: "2026-01-05"}, summer, "2026-01-05T00:00:00Z", false},
+		{"since_and_until", entryListArgs{since: "2026-07-01", until: "2026-07-02"}, summer, "2026-06-30T23:00:00Z", true},
+		{"since_and_until_same_day", entryListArgs{since: "2026-07-01", until: "2026-07-01"}, summer, "2026-06-30T23:00:00Z", true},
+		{"until_today", entryListArgs{until: "2026-07-10"}, summer, "2026-07-09T23:00:00Z", true},
 
 		// On a day the clocks change, midnight has a different offset from the afternoon (§3.1)
-		{"today_clocks_go_forward", entryListArgs{}, time.Date(2026, 3, 29, 15, 0, 0, 0, loc), "2026-03-29T00:00:00Z", ""},
-		{"today_clocks_go_back", entryListArgs{}, time.Date(2026, 10, 25, 15, 0, 0, 0, loc), "2026-10-24T23:00:00Z", ""},
+		{"today_clocks_go_forward", entryListArgs{}, time.Date(2026, 3, 29, 15, 0, 0, 0, loc), "2026-03-29T00:00:00Z", false},
+		{"today_clocks_go_back", entryListArgs{}, time.Date(2026, 10, 25, 15, 0, 0, 0, loc), "2026-10-24T23:00:00Z", false},
 	}
 
 	for _, tc := range tests {
@@ -271,13 +297,8 @@ func TestValidateEntryListArgs_Success(t *testing.T) {
 			if got := start.Format(time.RFC3339); got != tc.wantStart {
 				t.Errorf("start want %s, got %s", tc.wantStart, got)
 			}
-
-			var gotEnd string
-			if end != nil {
-				gotEnd = end.Format(time.RFC3339)
-			}
-			if gotEnd != tc.wantEnd {
-				t.Errorf("end want %q, got %q", tc.wantEnd, gotEnd)
+			if got := end != nil; got != tc.wantEnd {
+				t.Errorf("end set want %v, got %v", tc.wantEnd, got)
 			}
 		})
 	}
@@ -291,13 +312,12 @@ func TestValidateEntryListArgs_Error(t *testing.T) {
 		args     entryListArgs
 		wantCode clierr.ErrorCode
 	}{
+		// What counts as a date is covered by the ParseDate tests
 		{"since_malformed", entryListArgs{since: "yesterday"}, clierr.InvalidTime},
 		{"until_malformed", entryListArgs{until: "yesterday"}, clierr.InvalidTime},
-		{"since_in_future", entryListArgs{since: "12:01"}, clierr.InvalidTime},
-		{"until_in_future", entryListArgs{until: "12:01"}, clierr.InvalidTime},
-		{"until_before_since", entryListArgs{since: "10:00", until: "09:59"}, clierr.Usage},
+		{"until_before_since", entryListArgs{since: "2026-07-02", until: "2026-07-01"}, clierr.Usage},
 		// With no --since the list starts today, so an earlier --until can't match anything
-		{"until_before_today", entryListArgs{until: "2026-07-09T23:59:59Z"}, clierr.Usage},
+		{"until_before_today", entryListArgs{until: "2026-07-09"}, clierr.Usage},
 	}
 
 	for _, tc := range tests {
@@ -327,8 +347,10 @@ func TestRun_List_Errors(t *testing.T) {
 		// --limit must be at least 1 (DESIGN.md §8)
 		{"limit_zero", []string{"list", "--limit", "0"}, clierr.Usage},
 		{"limit_negative", []string{"list", "--limit", "-1"}, clierr.Usage},
-		{"since_malformed", []string{"list", "--since", "yesterday"}, clierr.InvalidTime},
-		{"until_before_since", []string{"list", "--since", "2026-01-02T00:00:00Z", "--until", "2026-01-01T00:00:00Z"}, clierr.Usage},
+		// Only dates are accepted, not the times --at takes (DESIGN.md §3.2)
+		{"since_is_a_time", []string{"list", "--since", "2026-01-02T00:00:00Z"}, clierr.InvalidTime},
+		{"until_is_a_time", []string{"list", "--until", "09:00"}, clierr.InvalidTime},
+		{"until_before_since", []string{"list", "--since", "2026-01-02", "--until", "2026-01-01"}, clierr.Usage},
 	}
 
 	for _, tc := range tests {

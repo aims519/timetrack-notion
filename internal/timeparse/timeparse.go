@@ -71,6 +71,27 @@ func ParseAgo(input string, now time.Time) (time.Time, error) {
 	return now.Add(-1 * d).UTC(), nil
 }
 
+// ParseDate parses a date string in the format YYYY-MM-DD and returns a UTC time
+func ParseDate(input string, loc *time.Location, includeFullDay bool) (time.Time, error) {
+	parsed, err := time.ParseInLocation("2006-01-02", input, loc)
+	if err != nil {
+		return time.Time{}, &clierr.Error{Code: clierr.InvalidTime, Message: fmt.Sprintf(`"%s" is not in the required date format, YYYY-MM-DD, e.g. 2026-10-24`, input), Cause: err, Details: map[string]any{"input": input}}
+	}
+
+	if includeFullDay {
+		// include the whole day up to the last ms, don't cut off at midnight
+		ms, err := time.ParseDuration("1ms")
+		if err != nil {
+			return time.Time{}, err
+		}
+
+		parsed = parsed.AddDate(0, 0, 1)
+		parsed = parsed.Add(-1 * ms)
+	}
+
+	return parsed.UTC(), nil
+}
+
 // ParseDuration reads a duration passed in via --ago or --duration.
 // Duration should not be negative, with zeroes allowed
 func ParseDuration(input string) (time.Duration, error) {

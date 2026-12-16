@@ -90,7 +90,7 @@ func newEntryListCmd(a *app) *cobra.Command {
 // or flags with malformed values. Returns the UTC start and end times to be used in the store query.
 func validateEntryListArgs(ela entryListArgs, now time.Time, loc *time.Location) (startUTC time.Time, endUTC *time.Time, err error) {
 	if ela.since != "" {
-		startUTC, err = timeparse.Parse(ela.since, now, loc)
+		startUTC, err = timeparse.ParseDate(ela.since, loc, false)
 		if err != nil {
 			return startUTC, nil, err
 		}
@@ -101,7 +101,7 @@ func validateEntryListArgs(ela entryListArgs, now time.Time, loc *time.Location)
 	}
 
 	if ela.until != "" {
-		endTime, err := timeparse.Parse(ela.until, now, loc)
+		endTime, err := timeparse.ParseDate(ela.until, loc, true)
 		if err != nil {
 			return startUTC, nil, err
 		}

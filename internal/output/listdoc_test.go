@@ -136,14 +136,14 @@ func TestListDoc_WriteTable_WritesExpectedOutput(t *testing.T) {
 			`ID   Description   State   Start   End`,
 		}},
 		{"stopped", []Entry{stopped}, []string{
-			`ID     Description     State    Start   End`,
-			`1234   writing tests   synced   10:00   11:30`,
+			`ID     Description     State    Start              End`,
+			`1234   writing tests   synced   2026-01-01 10:00   2026-01-01 11:30`,
 		}},
 		// A running entry has no end time, and must not stop the others being listed
 		{"stopped_and_running", []Entry{stopped, running}, []string{
-			`ID     Description        State     Start   End`,
-			`1234   writing tests      synced    10:00   11:30`,
-			`5678   (no description)   pending   12:00   -`,
+			`ID     Description        State     Start              End`,
+			`1234   writing tests      synced    2026-01-01 10:00   2026-01-01 11:30`,
+			`5678   (no description)   pending   2026-01-01 12:00   -`,
 		}},
 	}
 

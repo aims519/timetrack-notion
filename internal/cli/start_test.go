@@ -623,6 +623,8 @@ func TestRun_TaskSelector_NotInitialised(t *testing.T) {
 		{name: "start_switch", running: true, args: []string{"start", "--switch", "-t", "1"}},
 		{name: "attach", running: true, args: []string{"attach", "1"}},
 		{name: "attach_full_id", running: true, args: []string{"attach", attachTaskID}},
+		{name: "list", running: true, args: []string{"list", "--task", "1"}},
+		{name: "list_full_id", running: true, args: []string{"list", "--task", attachTaskID}},
 	}
 
 	for _, tc := range tests {

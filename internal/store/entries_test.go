@@ -533,7 +533,7 @@ func TestListEntries_Selection(t *testing.T) {
 }
 
 // --unattached and --unsynced each narrow the list to only those entries, and together list the
-// entries that are both (§3.2)
+// entries that are both (§3.2). A task narrows it to that task's entries, alone or with a filter
 func TestListEntries_Filters(t *testing.T) {
 	st := openSyncTestStore(t)
 	insertAttachEntries(t, st, []attachEntry{
@@ -560,6 +560,9 @@ func TestListEntries_Filters(t *testing.T) {
 		{name: "unattached", args: ListEntryArgs{Unattached: true}, want: []string{"unattached", "running"}},
 		{name: "unsynced", args: ListEntryArgs{Unsynced: true}, want: []string{"pending", "failed", "blocked", "unattached", "running"}},
 		{name: "both", args: ListEntryArgs{Unattached: true, Unsynced: true}, want: []string{"unattached", "running"}},
+		{name: "task", args: ListEntryArgs{TaskPageID: ptr(syncTaskID)}, want: []string{"synced", "pending", "failed", "blocked"}},
+		{name: "task_and_unsynced", args: ListEntryArgs{TaskPageID: ptr(syncTaskID), Unsynced: true}, want: []string{"pending", "failed", "blocked"}},
+		{name: "task_with_no_entries", args: ListEntryArgs{TaskPageID: ptr("no-entries")}, want: nil},
 	}
 
 	for _, tc := range tests {

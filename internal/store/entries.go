@@ -107,6 +107,7 @@ type ListEntryArgs struct {
 	EndUTC     *time.Time
 	Unattached bool
 	Unsynced   bool
+	TaskPageID *string
 }
 
 // ListEntries returns a list of local time entries filtered by their start time
@@ -140,8 +141,9 @@ func (s *Store) ListEntries(ctx context.Context, contextID string, args ListEntr
 		AND entries.deleted_at IS NULL
 		AND (?3 = 0 OR entries.task_page_id IS NULL)
 		AND (?4 = 0 OR entries.sync_state <> 'synced')
+		AND (?6 IS NULL OR entries.task_page_id = ?6)
 		ORDER BY entries.start_utc
-	`, contextID, startUTCStr, args.Unattached, args.Unsynced, endUTCStr)
+	`, contextID, startUTCStr, args.Unattached, args.Unsynced, endUTCStr, args.TaskPageID)
 	if err != nil {
 		return nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries: " + err.Error(), Cause: err, Details: map[string]any{"path": s.dbPath}}
 	}

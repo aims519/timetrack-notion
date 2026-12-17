@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -19,6 +21,7 @@ type entryListArgs struct {
 	until      string
 	week       bool
 	wide       bool
+	task       string
 }
 
 // newEntryListCmd builds and returns the tt list command with associated flags
@@ -40,6 +43,10 @@ func newEntryListCmd(a *app) *cobra.Command {
 				return &clierr.Error{Code: clierr.Usage, Message: "--limit must be at least 1"}
 			}
 
+			if cmd.Flag("task").Changed && ela.task == "" {
+				return &clierr.Error{Code: clierr.Usage, Message: "--task selector value cannot be empty"}
+			}
+
 			loc, err := timeparse.CurrentLocation()
 			if err != nil {
 				return err
@@ -52,11 +59,32 @@ func newEntryListCmd(a *app) *cobra.Command {
 				return err
 			}
 
+			// task filter
+			shortIDMap, err := buildShortIDMap(cmd.Context(), a.db)
+			if err != nil {
+				return err
+			}
+
+			var taskPageID *string
+			if ela.task != "" {
+				err = requireConnectedContext(cmd.Context(), a.db, store.DefaultContextID)
+				if err != nil {
+					return err
+				}
+
+				taskPageID, err = resolveListTaskFilterPageID(cmd.Context(), a.db, ela, shortIDMap)
+				if err != nil {
+					return err
+				}
+			}
+
+			// Query database
 			listArgs := store.ListEntryArgs{
 				StartUTC:   startUTC,
 				EndUTC:     endUTC,
 				Unattached: ela.unattached,
 				Unsynced:   ela.unsynced,
+				TaskPageID: taskPageID,
 			}
 			entries, err := a.db.ListEntries(cmd.Context(), store.DefaultContextID, listArgs)
 			if err != nil {
@@ -81,11 +109,6 @@ func newEntryListCmd(a *app) *cobra.Command {
 				entries = entries[:ela.limit]
 			}
 
-			shortIDMap, err := buildShortIDMap(cmd.Context(), a.db)
-			if err != nil {
-				return err
-			}
-
 			var mappedEntries []output.Entry
 			for _, e := range entries {
 				mappedEntries = append(mappedEntries, mapDBEntry(e, shortIDMap))
@@ -104,6 +127,7 @@ func newEntryListCmd(a *app) *cobra.Command {
 	listCmd.Flags().StringVar(&ela.until, "until", "", "returns entries with a start time <= YYYY-MM-DD")
 	listCmd.Flags().BoolVar(&ela.wide, "wide", false, fmt.Sprintf(`show entry descriptions in full, otherwise they are cut to %v characters`, output.MaxEntryDescriptionLength))
 	listCmd.Flags().BoolVar(&ela.week, "week", false, "returns entries started during the current week (MON-SUN)")
+	listCmd.Flags().StringVar(&ela.task, "task", "", "returns entries that are attached to the provided task, select using order number, short ID ")
 
 	return listCmd
 }
@@ -153,4 +177,35 @@ func validateEntryListArgs(ela entryListArgs, now time.Time, loc *time.Location)
 	}
 
 	return startUTC, endUTC, nil
+}
+
+// resolveListTaskFilterPageID attempts to match the user-provided task selector string to a task page ID via a store lookup
+func resolveListTaskFilterPageID(ctx context.Context, s *store.Store, ela entryListArgs, shortIDMap map[string]string) (*string, error) {
+	taskSelector, err := buildTaskSelector(ela.task, true, shortIDMap) // include tasks marked as done
+	if err != nil {
+		return nil, handleListTaskFilterError(err, shortIDMap, ela.task)
+	}
+
+	taskPageID, err := s.ResolveTask(ctx, taskSelector)
+	if err != nil {
+		return nil, handleListTaskFilterError(err, shortIDMap, ela.task)
+	}
+
+	return taskPageID, nil
+}
+
+// handleTaskErrors takes errors returned from commands that attach tasks to entries, and provides the appropriate context
+// for the final CLI error
+func handleListTaskFilterError(err error, shortIDMap map[string]string, taskSelector string) error {
+	var ambiguousTaskErr *store.AmbiguousTaskError
+	if errors.As(err, &ambiguousTaskErr) {
+		listDoc := mapDbTasks(ambiguousTaskErr.Candidates, shortIDMap, false, nil)
+		return &clierr.Error{Code: clierr.AmbiguousSelector, Message: "unable to find unique task", Details: map[string]any{"selector": taskSelector, "candidates": listDoc.Tasks}}
+	}
+
+	if errors.Is(err, store.ErrTaskNotFound) {
+		return &clierr.Error{Code: clierr.NotFound, Message: store.ErrTaskNotFound.Error(), Details: map[string]any{"selector": taskSelector}}
+	}
+
+	return err
 }

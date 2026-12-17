@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -422,6 +424,167 @@ func TestRun_List_Range(t *testing.T) {
 	}
 }
 
+const (
+	listOpenTaskID   = "9999999999999999999999999a111111"
+	listDoneTaskID   = "9999999999999999999999999b222222"
+	listSharedTaskID = "9999999999999999999999999c333333"
+	listSharedDoneID = "9999999999999999999999999d444444"
+	listGoneTaskID   = "9999999999999999999999999e555555"
+)
+
+// seedTaskEntries caches an open task (order 1), a done one (order 2), an open and a done one that
+// share order 3, and one that's gone. On 1 January it records entries for the first two and one
+// with no task, each a different length so the totals show which were counted
+func seedTaskEntries(t *testing.T, dbPath string) {
+	t.Helper()
+	seedConnectedContext(t, dbPath)
+
+	edited := time.Date(2026, 11, 3, 8, 0, 0, 0, time.UTC)
+	tasks := []store.Task{
+		{ContextID: store.DefaultContextID, PageID: listOpenTaskID, Name: "Open", SortOrder: ptr(1.0), LastEditedTime: edited},
+		{ContextID: store.DefaultContextID, PageID: listDoneTaskID, Name: "Done", SortOrder: ptr(2.0), Done: true, LastEditedTime: edited},
+		{ContextID: store.DefaultContextID, PageID: listSharedTaskID, Name: "Shared", SortOrder: ptr(3.0), LastEditedTime: edited},
+		{ContextID: store.DefaultContextID, PageID: listSharedDoneID, Name: "Shared done", SortOrder: ptr(3.0), Done: true, LastEditedTime: edited},
+	}
+	gone := store.Task{ContextID: store.DefaultContextID, PageID: listGoneTaskID, Name: "Gone", SortOrder: ptr(4.0), LastEditedTime: edited}
+
+	// The second full refresh is without the gone task, so it's cached but marked gone
+	onStore(t, dbPath, func(st *store.Store) {
+		if _, err := st.RefreshTasks(t.Context(), append(slices.Clone(tasks), gone), edited, true); err != nil {
+			t.Fatalf("first RefreshTasks(): %v", err)
+		}
+		if _, err := st.RefreshTasks(t.Context(), tasks, edited.Add(time.Hour), true); err != nil {
+			t.Fatalf("second RefreshTasks(): %v", err)
+		}
+	})
+
+	for _, args := range [][]string{
+		{"start", "open first", "--task", listOpenTaskID, "--at", "2026-01-01T09:00:00Z"}, // 10
+		{"stop", "--at", "2026-01-01T09:10:00Z"},
+		{"start", "done", "--task", listDoneTaskID, "--at", "2026-01-01T10:00:00Z"}, // 20
+		{"stop", "--at", "2026-01-01T10:20:00Z"},
+		{"start", "unattached", "--at", "2026-01-01T11:00:00Z"}, // 40
+		{"stop", "--at", "2026-01-01T11:40:00Z"},
+		{"start", "open second", "--task", listOpenTaskID, "--at", "2026-01-01T12:00:00Z"}, // 5
+		{"stop", "--at", "2026-01-01T12:05:00Z"},
+	} {
+		if code, _, stderr := runTT(t, args...); code != 0 {
+			t.Fatalf("%v = %d, want 0 (stderr: %q)", args, code, stderr)
+		}
+	}
+}
+
+// --task takes any kind of selector, and always matches done tasks, by order number too (§3.1)
+func TestRun_List_Task(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	t.Setenv("TT_DB", dbPath)
+	t.Setenv("TT_TIMEZONE", "UTC")
+	seedTaskEntries(t, dbPath)
+
+	open := []string{"open first", "open second"}
+
+	tests := []struct {
+		name          string
+		flags         []string
+		want          []string
+		wantTotal     int
+		wantTruncated bool
+	}{
+		{"no_task", nil, []string{"open first", "done", "unattached", "open second"}, 75, false},
+		{"order", []string{"--task", "1"}, open, 15, false},
+		{"short_id", []string{"--task", "111111"}, open, 15, false},
+		{"full_id", []string{"--task", listOpenTaskID}, open, 15, false},
+		{"done_order", []string{"--task", "2"}, []string{"done"}, 20, false},
+		{"done_short_id", []string{"--task", "222222"}, []string{"done"}, 20, false},
+		// A task that exists but has no entries isn't an error
+		{"no_entries", []string{"--task", "333333"}, nil, 0, false},
+		// The limit applies to the task's entries, and the total still covers all of them
+		{"with_limit", []string{"--task", "1", "--limit", "1"}, open[:1], 15, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := append([]string{"--since", "2026-01-01", "--until", "2026-01-01"}, tc.flags...)
+			got := runList(t, flags...)
+
+			var descriptions []string
+			for _, e := range got.Entries {
+				if e.Description == nil {
+					t.Fatalf("entry %s has no description", e.ID)
+				}
+				descriptions = append(descriptions, *e.Description)
+			}
+			if !slices.Equal(descriptions, tc.want) {
+				t.Errorf("list %v want %q, got %q", flags, tc.want, descriptions)
+			}
+			if got.TotalMinutes != tc.wantTotal {
+				t.Errorf("list %v total_minutes want %d, got %d", flags, tc.wantTotal, got.TotalMinutes)
+			}
+			if got.Truncated != tc.wantTruncated {
+				t.Errorf("list %v truncated want %v, got %v", flags, tc.wantTruncated, got.Truncated)
+			}
+		})
+	}
+}
+
+// A selector that doesn't match exactly one task fails, and reports the selector as typed. An
+// ambiguous one lists its candidates, done tasks included (§3.1, §8)
+func TestRun_List_Task_Errors(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	t.Setenv("TT_DB", dbPath)
+	t.Setenv("TT_TIMEZONE", "UTC")
+	seedTaskEntries(t, dbPath)
+
+	tests := []struct {
+		name           string
+		selector       string
+		wantCode       clierr.ErrorCode
+		wantCandidates []map[string]any
+	}{
+		{"order_number", "999", clierr.NotFound, nil},
+		// The short ID resolves in the CLI, but the task is gone, so the store finds nothing
+		{"short_id_of_gone_task", "555555", clierr.NotFound, nil},
+		// Matches no rule at all, so the CLI fails before the store is asked
+		{"matches_no_rule", "not-a-task", clierr.NotFound, nil},
+		{"ambiguous_order", "3.0", clierr.AmbiguousSelector, []map[string]any{
+			{"page_id": listSharedTaskID, "short_id": "333333", "order": 3.0, "name": "Shared", "project": nil, "done": false},
+			{"page_id": listSharedDoneID, "short_id": "444444", "order": 3.0, "name": "Shared done", "project": nil, "done": true},
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := runTT(t, "list", "--task", tc.selector)
+			if code != 3 {
+				t.Errorf("list --task %s = %d, want 3", tc.selector, code)
+			}
+			if len(stdout) != 0 {
+				t.Errorf("stdout want empty on failure, got %q", stdout)
+			}
+
+			var got attachErrorOutput
+			if err := json.Unmarshal(stderr, &got); err != nil {
+				t.Fatalf("unable to decode list error %q: %v", stderr, err)
+			}
+			if got.Error.Code != string(tc.wantCode) {
+				t.Errorf("error.code want %q, got %q", tc.wantCode, got.Error.Code)
+			}
+			if got.Error.Details.Selector != tc.selector {
+				t.Errorf("error.details.selector want %q, got %q", tc.selector, got.Error.Details.Selector)
+			}
+
+			// Candidates are in no particular order, so sort them by page ID to compare
+			candidates := got.Error.Details.Candidates
+			slices.SortFunc(candidates, func(a, b map[string]any) int {
+				return strings.Compare(fmt.Sprint(a["page_id"]), fmt.Sprint(b["page_id"]))
+			})
+			if !reflect.DeepEqual(candidates, tc.wantCandidates) {
+				t.Errorf("error.details.candidates = %v, want %v", candidates, tc.wantCandidates)
+			}
+		})
+	}
+}
+
 // A blocked entry says why it's blocked, so a script can tell what to fix (§8)
 func TestRun_List_BlockedEntry_HasSyncError(t *testing.T) {
 	const message = "task not found in Notion"
@@ -656,6 +819,8 @@ func TestRun_List_Errors(t *testing.T) {
 		{"until_is_a_time", []string{"list", "--until", "09:00"}, clierr.InvalidTime},
 		{"until_before_since", []string{"list", "--since", "2026-01-02", "--until", "2026-01-01"}, clierr.Usage},
 		{"week_and_since", []string{"list", "--week", "--since", "2026-01-01"}, clierr.Usage},
+		// --task always needs a value (DESIGN.md §3.1), so it mustn't list every task's entries
+		{"task_empty", []string{"list", "--task", ""}, clierr.Usage},
 	}
 
 	for _, tc := range tests {

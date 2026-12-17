@@ -126,27 +126,14 @@ func newListCmd(a *app) *cobra.Command {
 				return &clierr.Error{Code: clierr.Usage, Message: "--project must not be empty"}
 			}
 
-			var projectID *string
+			var projectPageID *string
 			if cmd.Flag("project").Changed {
-				projects, err := a.db.ProjectsByName(cmd.Context(), projectName)
-				if err != nil {
-					return err
+				foundPageID, resolveErr := resolveProjectPageID(cmd.Context(), a.db, projectName)
+				if resolveErr != nil {
+					return resolveErr
 				}
 
-				if len(projects) == 0 {
-					return &clierr.Error{Code: clierr.NotFound, Message: fmt.Sprintf("no project found that matches %q", projectName), Details: map[string]any{"selector": projectName}}
-				}
-
-				if len(projects) > 1 {
-					refs := make([]output.ProjectRef, len(projects))
-					for i, v := range projects {
-						refs[i] = output.ProjectRef{PageID: v.PageID, Name: v.Name}
-					}
-
-					return &clierr.Error{Code: clierr.AmbiguousSelector, Message: fmt.Sprintf("more than one project matches %q", projectName), Details: map[string]any{"selector": projectName, "candidates": refs}}
-				}
-
-				projectID = &projects[0].PageID
+				projectPageID = foundPageID
 			}
 
 			loc, err := timeparse.CurrentLocation()
@@ -164,7 +151,7 @@ func newListCmd(a *app) *cobra.Command {
 			}
 
 			// Fetch tasks
-			tasks, truncated, err := a.db.ListTasks(cmd.Context(), limit, all, projectID)
+			tasks, truncated, err := a.db.ListTasks(cmd.Context(), limit, all, projectPageID)
 			if err != nil {
 				return err
 			}
@@ -219,4 +206,27 @@ func autoRefreshTaskCache(ctx context.Context, a *app, notionToken string) ([]ou
 	}
 
 	return nil, nil
+}
+
+// resolveProjectPageID is a helper for looking up a project from the store using a provided project name
+func resolveProjectPageID(ctx context.Context, s *store.Store, projectName string) (*string, error) {
+	projects, err := s.ProjectsByName(ctx, projectName)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(projects) == 0 {
+		return nil, &clierr.Error{Code: clierr.NotFound, Message: fmt.Sprintf("no project found that matches %q", projectName), Details: map[string]any{"selector": projectName}}
+	}
+
+	if len(projects) > 1 {
+		refs := make([]output.ProjectRef, len(projects))
+		for i, v := range projects {
+			refs[i] = output.ProjectRef{PageID: v.PageID, Name: v.Name}
+		}
+
+		return nil, &clierr.Error{Code: clierr.AmbiguousSelector, Message: fmt.Sprintf("more than one project matches %q", projectName), Details: map[string]any{"selector": projectName, "candidates": refs}}
+	}
+
+	return &projects[0].PageID, nil
 }

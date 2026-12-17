@@ -13,14 +13,15 @@ import (
 )
 
 type entryListArgs struct {
-	unattached bool
-	unsynced   bool
-	limit      int
-	since      string
-	until      string
-	week       bool
-	wide       bool
-	task       string
+	unattached  bool
+	unsynced    bool
+	limit       int
+	since       string
+	until       string
+	week        bool
+	wide        bool
+	task        string
+	projectName string
 }
 
 // newEntryListCmd builds and returns the tt list command with associated flags
@@ -46,6 +47,10 @@ func newEntryListCmd(a *app) *cobra.Command {
 				return &clierr.Error{Code: clierr.Usage, Message: "--task selector value cannot be empty"}
 			}
 
+			if cmd.Flag("project").Changed && ela.projectName == "" {
+				return &clierr.Error{Code: clierr.Usage, Message: "--project must not be empty"}
+			}
+
 			loc, err := timeparse.CurrentLocation()
 			if err != nil {
 				return err
@@ -64,26 +69,40 @@ func newEntryListCmd(a *app) *cobra.Command {
 				return err
 			}
 
-			var taskPageID *string
-			if ela.task != "" {
+			// Notion connection required before --task or --project filters can be used
+			if ela.task != "" || ela.projectName != "" {
 				err = requireConnectedContext(cmd.Context(), a.db, store.DefaultContextID)
 				if err != nil {
 					return err
 				}
+			}
 
+			var taskPageID *string
+			if ela.task != "" {
 				taskPageID, err = resolveListTaskFilterPageID(cmd.Context(), a.db, ela, shortIDMap)
 				if err != nil {
 					return err
 				}
 			}
 
+			var projectPageID *string
+			if ela.projectName != "" {
+				foundPageID, resolveErr := resolveProjectPageID(cmd.Context(), a.db, ela.projectName)
+				if resolveErr != nil {
+					return resolveErr
+				}
+
+				projectPageID = foundPageID
+			}
+
 			// Query database
 			listArgs := store.ListEntryArgs{
-				StartUTC:   startUTC,
-				EndUTC:     endUTC,
-				Unattached: ela.unattached,
-				Unsynced:   ela.unsynced,
-				TaskPageID: taskPageID,
+				StartUTC:      startUTC,
+				EndUTC:        endUTC,
+				Unattached:    ela.unattached,
+				Unsynced:      ela.unsynced,
+				TaskPageID:    taskPageID,
+				ProjectPageID: projectPageID,
 			}
 			entries, err := a.db.ListEntries(cmd.Context(), store.DefaultContextID, listArgs)
 			if err != nil {
@@ -127,6 +146,7 @@ func newEntryListCmd(a *app) *cobra.Command {
 	listCmd.Flags().BoolVar(&ela.wide, "wide", false, fmt.Sprintf(`show entry descriptions in full, otherwise they are cut to %v characters`, output.MaxEntryDescriptionLength))
 	listCmd.Flags().BoolVar(&ela.week, "week", false, "returns entries started during the current week (MON-SUN)")
 	listCmd.Flags().StringVar(&ela.task, "task", "", "returns entries that are attached to the provided task, select using order number, short ID, or full page ID")
+	listCmd.Flags().StringVar(&ela.projectName, "project", "", "returns entries that are attached to the provided project, select using the project name")
 
 	return listCmd
 }

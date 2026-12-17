@@ -625,6 +625,8 @@ func TestRun_TaskSelector_NotInitialised(t *testing.T) {
 		{name: "attach_full_id", running: true, args: []string{"attach", attachTaskID}},
 		{name: "list", running: true, args: []string{"list", "--task", "1"}},
 		{name: "list_full_id", running: true, args: []string{"list", "--task", attachTaskID}},
+		// A project is chosen from the cache too, so it needs a connected context as well
+		{name: "list_project", running: true, args: []string{"list", "--project", "Sabbatical"}},
 	}
 
 	for _, tc := range tests {

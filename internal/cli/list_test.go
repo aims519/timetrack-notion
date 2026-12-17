@@ -585,6 +585,125 @@ func TestRun_List_Task_Errors(t *testing.T) {
 	}
 }
 
+// seedProjectEntries caches the projects and tasks from seedProjectFilter, and records an entry on
+// 1 January for each task, plus one with no task
+func seedProjectEntries(t *testing.T, dbPath string, defaultProject *string) {
+	t.Helper()
+	seedConnectedContext(t, dbPath)
+	seedProjectFilter(t, dbPath, defaultProject)
+
+	for _, args := range [][]string{
+		{"start", "sabbatical", "--task", filterSabbaticalTask, "--at", "2026-01-01T09:00:00Z"},
+		{"start", "tracker", "--switch", "--task", filterTrackerTask, "--at", "2026-01-01T10:00:00Z"},
+		{"start", "admin", "--switch", "--task", filterAdminTask, "--at", "2026-01-01T11:00:00Z"},
+		{"start", "no project", "--switch", "--task", filterNoProjectTask, "--at", "2026-01-01T12:00:00Z"},
+		{"start", "unattached", "--switch", "--at", "2026-01-01T13:00:00Z"},
+		{"start", "sabbatical again", "--switch", "--task", filterSabbaticalTask, "--at", "2026-01-01T14:00:00Z"},
+		{"stop", "--at", "2026-01-01T15:00:00Z"},
+	} {
+		if code, _, stderr := runTT(t, args...); code != 0 {
+			t.Fatalf("%v = %d, want 0 (stderr: %q)", args, code, stderr)
+		}
+	}
+}
+
+// --project takes a project name, matched ignoring case, as on task list (§3.3). Which entries are
+// in a project is covered by the store tests
+func TestRun_List_Project(t *testing.T) {
+	all := []string{"sabbatical", "tracker", "admin", "no project", "unattached", "sabbatical again"}
+
+	tests := []struct {
+		name           string
+		defaultProject *string
+		flags          []string
+		want           []string
+	}{
+		{name: "no_project", want: all},
+		{name: "project", flags: []string{"--project", "Sabbatical"}, want: []string{"sabbatical", "sabbatical again"}},
+		{name: "ignores_case", flags: []string{"--project", "tRACKER"}, want: []string{"tracker"}},
+		// The default project scopes task selection, not which entries are listed
+		{name: "default_project_not_applied", defaultProject: ptr(filterSabbaticalProject), want: all},
+		{name: "overrides_default_project", defaultProject: ptr(filterSabbaticalProject), flags: []string{"--project", "Tracker"}, want: []string{"tracker"}},
+		{name: "with_task_in_project", flags: []string{"--project", "Sabbatical", "--task", filterSabbaticalTask}, want: []string{"sabbatical", "sabbatical again"}},
+		{name: "with_task_elsewhere", flags: []string{"--project", "Sabbatical", "--task", filterTrackerTask}, want: nil},
+		{name: "with_limit", flags: []string{"--project", "Sabbatical", "--limit", "1"}, want: []string{"sabbatical"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "test.db")
+			t.Setenv("TT_DB", dbPath)
+			t.Setenv("TT_TIMEZONE", "UTC")
+			seedProjectEntries(t, dbPath, tc.defaultProject)
+
+			flags := append([]string{"--since", "2026-01-01", "--until", "2026-01-01"}, tc.flags...)
+			got := runList(t, flags...)
+
+			var descriptions []string
+			for _, e := range got.Entries {
+				if e.Description == nil {
+					t.Fatalf("entry %s has no description", e.ID)
+				}
+				descriptions = append(descriptions, *e.Description)
+			}
+			if !slices.Equal(descriptions, tc.want) {
+				t.Errorf("list %v want %q, got %q", flags, tc.want, descriptions)
+			}
+		})
+	}
+}
+
+// A name that doesn't match exactly one project fails, and reports the name as typed. An ambiguous
+// one lists its candidates (§8)
+func TestRun_List_Project_Errors(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	t.Setenv("TT_DB", dbPath)
+	t.Setenv("TT_TIMEZONE", "UTC")
+	seedProjectEntries(t, dbPath, nil)
+
+	tests := []struct {
+		name           string
+		project        string
+		wantCode       clierr.ErrorCode
+		wantCandidates []map[string]any // in the order given, by name
+	}{
+		{"no_project_with_the_name", "Holiday", clierr.NotFound, nil},
+		{"gone_project", "Deleted", clierr.NotFound, nil},
+		{"part_of_a_name", "Sabb", clierr.NotFound, nil},
+		// Ignoring case, "ADMIN" matches both "Admin" and "admin"
+		{"several_projects_with_the_name", "ADMIN", clierr.AmbiguousSelector, []map[string]any{
+			{"page_id": filterAdminProject, "name": "Admin"},
+			{"page_id": filterAdminLowerProject, "name": "admin"},
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := runTT(t, "list", "--project", tc.project)
+			if code != 3 {
+				t.Errorf("list --project %s = %d, want 3", tc.project, code)
+			}
+			if len(stdout) != 0 {
+				t.Errorf("stdout want empty on failure, got %q", stdout)
+			}
+
+			var got attachErrorOutput
+			if err := json.Unmarshal(stderr, &got); err != nil {
+				t.Fatalf("unable to decode list error %q: %v", stderr, err)
+			}
+			if got.Error.Code != string(tc.wantCode) {
+				t.Errorf("error.code want %q, got %q", tc.wantCode, got.Error.Code)
+			}
+			if got.Error.Details.Selector != tc.project {
+				t.Errorf("error.details.selector want %q, got %q", tc.project, got.Error.Details.Selector)
+			}
+			if !reflect.DeepEqual(got.Error.Details.Candidates, tc.wantCandidates) {
+				t.Errorf("error.details.candidates = %v, want %v", got.Error.Details.Candidates, tc.wantCandidates)
+			}
+		})
+	}
+}
+
 // A blocked entry says why it's blocked, so a script can tell what to fix (§8)
 func TestRun_List_BlockedEntry_HasSyncError(t *testing.T) {
 	const message = "task not found in Notion"
@@ -821,6 +940,7 @@ func TestRun_List_Errors(t *testing.T) {
 		{"week_and_since", []string{"list", "--week", "--since", "2026-01-01"}, clierr.Usage},
 		// --task always needs a value (DESIGN.md §3.1), so it mustn't list every task's entries
 		{"task_empty", []string{"list", "--task", ""}, clierr.Usage},
+		{"project_empty", []string{"list", "--project", ""}, clierr.Usage},
 	}
 
 	for _, tc := range tests {

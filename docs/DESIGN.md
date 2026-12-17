@@ -94,7 +94,7 @@ In a local-only context there is no task cache: selectors and `--pick` fail with
 
 | Command | Behaviour |
 |---|---|
-| `tt list [--week \| --since/--until DATE] [--task S] [--project P] [--unattached] [--unsynced] [--limit N] [--wide]` | Today's entries by default, chronological. An entry belongs to the day it started. `--since` and `--until` take a date (`YYYY-MM-DD`) in the local zone, and both days are included. `--unattached` and `--unsynced` are filters: each lists only those entries, where plain `list` includes them with the rest. `--task` takes a selector (§3.1), done tasks included; there is no `--pick`. `--wide` stops truncation. |
+| `tt list [--week \| --since/--until DATE] [--task S] [--project NAME] [--unattached] [--unsynced] [--limit N] [--wide]` | Today's entries by default, chronological. An entry belongs to the day it started. `--since` and `--until` take a date (`YYYY-MM-DD`) in the local zone, and both days are included. `--unattached` and `--unsynced` are filters: each lists only those entries, where plain `list` includes them with the rest. `--task` takes a selector (§3.1), done tasks included; there is no `--pick`. `--project` takes a name, matched as in `task list --project`; the default project doesn't apply. `--wide` stops truncation. |
 | `tt attach [selector] [--entry ID] [--all]` | Links a task to the running entry, else the most recent one, or `--entry`. With no selector it opens the picker (so a selector is required without a terminal). `--all` adds done tasks to order numbers and the picker (§5). Needs a connected context. |
 | `tt edit <entry> [--description] [--start] [--end] [--task S \| --pick]` | Any change makes the entry `pending`, including a `blocked` one; a synced entry's Notion row is updated next sync. `--end` can't be set on a running entry (use `stop --at`). No detaching a task in v1. |
 | `tt delete <entry> [--yes] [--dry-run]` | Removed outright only if no Notion create was ever attempted (`create_attempted_at` null); otherwise tombstoned, and the next sync trashes the row. `--dry-run` says which, changing nothing. Deleting the running entry frees the timer. |
@@ -140,7 +140,7 @@ Exactly one row in v1.
 
 The first migration inserts the single row, local-only. Goose reads the schema version once and doesn't re-check it inside each migration's transaction, so two concurrent first runs would both apply the first migration. Opening the database therefore holds a lock file beside it across the first open and the migrations, so concurrent first runs create one row ([#9](https://github.com/aims519/timetrack-notion/issues/9)).
 
-While local-only, `start`, `stop`, `add`, `edit`, `delete`, `list` and `status` work with descriptions; `--task`, `--pick`, `attach`, `task` and `sync` fail with `not_initialised` (exit 5). `init` keeps the context's ID, so earlier entries simply remain, waiting to be attached.
+While local-only, `start`, `stop`, `add`, `edit`, `delete`, `list` and `status` work with descriptions; `--task`, `--pick`, `list --project`, `attach`, `task` and `sync` fail with `not_initialised` (exit 5). `init` keeps the context's ID, so earlier entries simply remain, waiting to be attached.
 
 ### `entries`
 

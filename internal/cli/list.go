@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -12,12 +13,15 @@ import (
 )
 
 type entryListArgs struct {
-	unattached bool
-	unsynced   bool
-	limit      int
-	since      string
-	until      string
-	wide       bool
+	unattached  bool
+	unsynced    bool
+	limit       int
+	since       string
+	until       string
+	week        bool
+	wide        bool
+	task        string
+	projectName string
 }
 
 // newEntryListCmd builds and returns the tt list command with associated flags
@@ -39,6 +43,14 @@ func newEntryListCmd(a *app) *cobra.Command {
 				return &clierr.Error{Code: clierr.Usage, Message: "--limit must be at least 1"}
 			}
 
+			if cmd.Flag("task").Changed && ela.task == "" {
+				return &clierr.Error{Code: clierr.Usage, Message: "--task selector value cannot be empty"}
+			}
+
+			if cmd.Flag("project").Changed && ela.projectName == "" {
+				return &clierr.Error{Code: clierr.Usage, Message: "--project must not be empty"}
+			}
+
 			loc, err := timeparse.CurrentLocation()
 			if err != nil {
 				return err
@@ -51,11 +63,46 @@ func newEntryListCmd(a *app) *cobra.Command {
 				return err
 			}
 
+			// task filter
+			shortIDMap, err := buildShortIDMap(cmd.Context(), a.db)
+			if err != nil {
+				return err
+			}
+
+			// Notion connection required before --task or --project filters can be used
+			if ela.task != "" || ela.projectName != "" {
+				err = requireConnectedContext(cmd.Context(), a.db, store.DefaultContextID)
+				if err != nil {
+					return err
+				}
+			}
+
+			var taskPageID *string
+			if ela.task != "" {
+				taskPageID, err = resolveListTaskFilterPageID(cmd.Context(), a.db, ela, shortIDMap)
+				if err != nil {
+					return err
+				}
+			}
+
+			var projectPageID *string
+			if ela.projectName != "" {
+				foundPageID, resolveErr := resolveProjectPageID(cmd.Context(), a.db, ela.projectName)
+				if resolveErr != nil {
+					return resolveErr
+				}
+
+				projectPageID = foundPageID
+			}
+
+			// Query database
 			listArgs := store.ListEntryArgs{
-				StartUTC:   startUTC,
-				EndUTC:     endUTC,
-				Unattached: ela.unattached,
-				Unsynced:   ela.unsynced,
+				StartUTC:      startUTC,
+				EndUTC:        endUTC,
+				Unattached:    ela.unattached,
+				Unsynced:      ela.unsynced,
+				TaskPageID:    taskPageID,
+				ProjectPageID: projectPageID,
 			}
 			entries, err := a.db.ListEntries(cmd.Context(), store.DefaultContextID, listArgs)
 			if err != nil {
@@ -80,11 +127,6 @@ func newEntryListCmd(a *app) *cobra.Command {
 				entries = entries[:ela.limit]
 			}
 
-			shortIDMap, err := buildShortIDMap(cmd.Context(), a.db)
-			if err != nil {
-				return err
-			}
-
 			var mappedEntries []output.Entry
 			for _, e := range entries {
 				mappedEntries = append(mappedEntries, mapDBEntry(e, shortIDMap))
@@ -102,6 +144,9 @@ func newEntryListCmd(a *app) *cobra.Command {
 	listCmd.Flags().StringVar(&ela.since, "since", "", "returns entries with a start time >= YYYY-MM-DD")
 	listCmd.Flags().StringVar(&ela.until, "until", "", "returns entries with a start time <= YYYY-MM-DD")
 	listCmd.Flags().BoolVar(&ela.wide, "wide", false, fmt.Sprintf(`show entry descriptions in full, otherwise they are cut to %v characters`, output.MaxEntryDescriptionLength))
+	listCmd.Flags().BoolVar(&ela.week, "week", false, "returns entries started during the current week (MON-SUN)")
+	listCmd.Flags().StringVar(&ela.task, "task", "", "returns entries that are attached to the provided task, select using order number, short ID, or full page ID")
+	listCmd.Flags().StringVar(&ela.projectName, "project", "", "returns entries that are attached to the provided project, select using the project name")
 
 	return listCmd
 }
@@ -109,6 +154,23 @@ func newEntryListCmd(a *app) *cobra.Command {
 // validateEntryListArgs checks for invalid combinations of flags, required flags that are missing,
 // or flags with malformed values. Returns the UTC start and end times to be used in the store query.
 func validateEntryListArgs(ela entryListArgs, now time.Time, loc *time.Location) (startUTC time.Time, endUTC *time.Time, err error) {
+	if ela.week && (ela.since != "" || ela.until != "") {
+		return time.Time{}, nil, &clierr.Error{Code: clierr.Usage, Message: "--week cannot be used at the same time as --since/until"}
+	}
+
+	// calculate start of current week
+	if ela.week {
+		startOfWeek := now
+		for startOfWeek.Weekday() != time.Monday {
+			startOfWeek = startOfWeek.AddDate(0, 0, -1)
+		}
+
+		year, month, day := startOfWeek.Date()
+		startOfWeek = time.Date(year, month, day, 0, 0, 0, 0, loc)
+
+		return startOfWeek.UTC(), nil, nil
+	}
+
 	if ela.since != "" {
 		startUTC, err = timeparse.ParseDate(ela.since, loc, false)
 		if err != nil {
@@ -117,7 +179,7 @@ func validateEntryListArgs(ela entryListArgs, now time.Time, loc *time.Location)
 	} else {
 		// default to start of today if not since date provided
 		year, month, day := now.Date()
-		startUTC = time.Date(year, month, day, 0, 0, 0, 0, loc).UTC()
+		startUTC = timeparse.StartOfDate(year, month, day, loc).UTC()
 	}
 
 	if ela.until != "" {
@@ -134,4 +196,19 @@ func validateEntryListArgs(ela entryListArgs, now time.Time, loc *time.Location)
 	}
 
 	return startUTC, endUTC, nil
+}
+
+// resolveListTaskFilterPageID attempts to match the user-provided task selector string to a task page ID via a store lookup
+func resolveListTaskFilterPageID(ctx context.Context, s *store.Store, ela entryListArgs, shortIDMap map[string]string) (*string, error) {
+	taskSelector, err := buildTaskSelector(ela.task, true, shortIDMap) // include tasks marked as done
+	if err != nil {
+		return nil, handleTaskErrors(err, shortIDMap, ela.task, "")
+	}
+
+	taskPageID, err := s.ResolveTask(ctx, taskSelector)
+	if err != nil {
+		return nil, handleTaskErrors(err, shortIDMap, ela.task, "")
+	}
+
+	return taskPageID, nil
 }

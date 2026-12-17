@@ -129,6 +129,8 @@ func TestListDoc_WriteTable_WritesExpectedOutput(t *testing.T) {
 
 	stopped := Entry{ID: "1234", Start: NewUTCTime(time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)), End: &end, Description: &description, SyncState: "synced"}
 	running := Entry{ID: "5678", Start: NewUTCTime(time.Date(2026, 1, 1, 11, 0, 0, 0, time.UTC)), SyncState: "pending"}
+	attached := stopped
+	attached.Task = &TaskRef{PageID: "1111111111111111111111111a123456", ShortID: "123456", Name: "Entry command"}
 
 	// want holds the lines without their trailing newlines, as in the status table test
 	tests := []struct {
@@ -137,17 +139,22 @@ func TestListDoc_WriteTable_WritesExpectedOutput(t *testing.T) {
 		want    []string
 	}{
 		{"no_entries", nil, []string{
-			`ID   Description   State   Start   End`,
+			`ID   Description   Task   State   Start   End`,
 		}},
 		{"stopped", []Entry{stopped}, []string{
-			`ID     Description     State    Start              End`,
-			`1234   writing tests   synced   2026-01-01 10:00   2026-01-01 11:30`,
+			`ID     Description     Task   State    Start              End`,
+			`1234   writing tests   -      synced   2026-01-01 10:00   2026-01-01 11:30`,
 		}},
 		// A running entry has no end time, and must not stop the others being listed
 		{"stopped_and_running", []Entry{stopped, running}, []string{
-			`ID     Description        State     Start              End`,
-			`1234   writing tests      synced    2026-01-01 10:00   2026-01-01 11:30`,
-			`5678   (no description)   pending   2026-01-01 12:00   -`,
+			`ID     Description        Task   State     Start              End`,
+			`1234   writing tests      -      synced    2026-01-01 10:00   2026-01-01 11:30`,
+			`5678   (no description)   -      pending   2026-01-01 12:00   -`,
+		}},
+		{"attached_and_unattached", []Entry{attached, running}, []string{
+			`ID     Description        Task                            State     Start              End`,
+			`1234   writing tests      "Entry command" [task 123456]   synced    2026-01-01 10:00   2026-01-01 11:30`,
+			`5678   (no description)   -                               pending   2026-01-01 12:00   -`,
 		}},
 	}
 

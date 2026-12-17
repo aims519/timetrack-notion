@@ -533,7 +533,7 @@ func TestListEntries_Selection(t *testing.T) {
 }
 
 // --unattached and --unsynced each narrow the list to only those entries, and together list the
-// entries that are both (§3.2)
+// entries that are both (§3.2). A task narrows it to that task's entries, alone or with a filter
 func TestListEntries_Filters(t *testing.T) {
 	st := openSyncTestStore(t)
 	insertAttachEntries(t, st, []attachEntry{
@@ -560,6 +560,72 @@ func TestListEntries_Filters(t *testing.T) {
 		{name: "unattached", args: ListEntryArgs{Unattached: true}, want: []string{"unattached", "running"}},
 		{name: "unsynced", args: ListEntryArgs{Unsynced: true}, want: []string{"pending", "failed", "blocked", "unattached", "running"}},
 		{name: "both", args: ListEntryArgs{Unattached: true, Unsynced: true}, want: []string{"unattached", "running"}},
+		{name: "task", args: ListEntryArgs{TaskPageID: ptr(syncTaskID)}, want: []string{"synced", "pending", "failed", "blocked"}},
+		{name: "task_and_unsynced", args: ListEntryArgs{TaskPageID: ptr(syncTaskID), Unsynced: true}, want: []string{"pending", "failed", "blocked"}},
+		{name: "task_with_no_entries", args: ListEntryArgs{TaskPageID: ptr("no-entries")}, want: nil},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.args.StartUTC = listStart
+
+			got, err := st.ListEntries(t.Context(), testContextID, tc.args)
+			if err != nil {
+				t.Fatalf("ListEntries() error = %v, want nil", err)
+			}
+
+			if ids := entryIDs(got); !slices.Equal(ids, tc.want) {
+				t.Errorf("ListEntries() ids = %v, want %v", ids, tc.want)
+			}
+		})
+	}
+}
+
+// A project narrows the list to entries whose task is in it, whether that task is open, done or
+// gone. An entry whose task has left the cache has no project, so it never matches
+func TestListEntries_Project(t *testing.T) {
+	const (
+		projectA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01"
+		projectB = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa02"
+		empty    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa03"
+	)
+
+	st := openSyncTestStore(t)
+	insertListTasks(t, st, []listTask{
+		{pageID: "open-in-a", name: "Open", project: ptr(projectA)},
+		{pageID: "done-in-a", name: "Done", project: ptr(projectA), done: true},
+		{pageID: "gone-in-a", name: "Gone", project: ptr(projectA), gone: true},
+		{pageID: "in-b", name: "In B", project: ptr(projectB)},
+		{pageID: "no-project", name: "No project"},
+	})
+	insertAttachEntries(t, st, []attachEntry{
+		{id: "open", start: "2026-11-10T09:00:00.000000000Z", end: "2026-11-10T09:30:00.000000000Z", taskID: "open-in-a", syncState: "synced"},
+		{id: "done", start: "2026-11-10T10:00:00.000000000Z", end: "2026-11-10T10:30:00.000000000Z", taskID: "done-in-a"},
+		{id: "gone", start: "2026-11-10T11:00:00.000000000Z", end: "2026-11-10T11:30:00.000000000Z", taskID: "gone-in-a"},
+		{id: "b", start: "2026-11-10T12:00:00.000000000Z", end: "2026-11-10T12:30:00.000000000Z", taskID: "in-b"},
+		{id: "no_project", start: "2026-11-10T13:00:00.000000000Z", end: "2026-11-10T13:30:00.000000000Z", taskID: "no-project"},
+		{id: "not_cached", start: "2026-11-10T14:00:00.000000000Z", end: "2026-11-10T14:30:00.000000000Z", taskID: "not-in-the-cache"},
+		{id: "unattached", start: "2026-11-10T15:00:00.000000000Z"},
+
+		// In the project, but a filter must not bring back what the plain list leaves out
+		{id: "deleted", start: "2026-11-10T08:00:00.000000000Z", end: "2026-11-10T08:30:00.000000000Z", taskID: "open-in-a", deletedAt: "2026-11-10T16:00:00.000000000Z"},
+		{id: "day_before", start: "2026-11-09T09:00:00.000000000Z", end: "2026-11-09T09:30:00.000000000Z", taskID: "open-in-a"},
+	})
+
+	tests := []struct {
+		name string
+		args ListEntryArgs
+		want []string
+	}{
+		{name: "no_project", want: []string{"open", "done", "gone", "b", "no_project", "not_cached", "unattached"}},
+		{name: "project", args: ListEntryArgs{ProjectPageID: ptr(projectA)}, want: []string{"open", "done", "gone"}},
+		{name: "other_project", args: ListEntryArgs{ProjectPageID: ptr(projectB)}, want: []string{"b"}},
+		{name: "project_with_no_entries", args: ListEntryArgs{ProjectPageID: ptr(empty)}, want: nil},
+		{name: "project_and_unsynced", args: ListEntryArgs{ProjectPageID: ptr(projectA), Unsynced: true}, want: []string{"done", "gone"}},
+		{name: "project_and_task_in_it", args: ListEntryArgs{ProjectPageID: ptr(projectA), TaskPageID: ptr("done-in-a")}, want: []string{"done"}},
+		{name: "project_and_task_elsewhere", args: ListEntryArgs{ProjectPageID: ptr(projectA), TaskPageID: ptr("in-b")}, want: nil},
+		// An unattached entry has no project
+		{name: "project_and_unattached", args: ListEntryArgs{ProjectPageID: ptr(projectA), Unattached: true}, want: nil},
 	}
 
 	for _, tc := range tests {

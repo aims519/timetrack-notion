@@ -843,24 +843,36 @@ func TestValidateEntryListArgs_Success(t *testing.T) {
 	}
 }
 
-// Some zones put the clocks forward at midnight, so that day has no 00:00. The week still starts at
-// midnight on Monday, whichever day it's listed on
-func TestValidateEntryListArgs_Week_SkippedMidnight(t *testing.T) {
+// Some zones put the clocks forward at midnight, so that day has no 00:00 and starts at 01:00. The
+// week still starts at midnight on Monday, whichever day it's listed on
+func TestValidateEntryListArgs_SkippedMidnight(t *testing.T) {
+	week := entryListArgs{week: true}
+
 	tests := []struct {
 		name      string
+		args      entryListArgs
 		zone      string
 		day       string
 		wantStart string
 	}{
 		// 00:00 is skipped on Sunday 6 September
-		{"santiago_day_before", "America/Santiago", "2026-09-05", "2026-08-31T00:00:00-04:00"},
-		{"santiago_same_day", "America/Santiago", "2026-09-06", "2026-08-31T00:00:00-04:00"},
-		{"santiago_day_after", "America/Santiago", "2026-09-07", "2026-09-07T00:00:00-03:00"},
+		{"today_santiago_day_before", entryListArgs{}, "America/Santiago", "2026-09-05", "2026-09-05T00:00:00-04:00"},
+		{"today_santiago_same_day", entryListArgs{}, "America/Santiago", "2026-09-06", "2026-09-06T01:00:00-03:00"},
+		{"today_santiago_day_after", entryListArgs{}, "America/Santiago", "2026-09-07", "2026-09-07T00:00:00-03:00"},
+		{"week_santiago_day_before", week, "America/Santiago", "2026-09-05", "2026-08-31T00:00:00-04:00"},
+		{"week_santiago_same_day", week, "America/Santiago", "2026-09-06", "2026-08-31T00:00:00-04:00"},
+		{"week_santiago_day_after", week, "America/Santiago", "2026-09-07", "2026-09-07T00:00:00-03:00"},
 
 		// 00:00 is skipped on Friday 24 April, so there are days left in the week after it
-		{"cairo_day_before", "Africa/Cairo", "2026-04-23", "2026-04-20T00:00:00+02:00"},
-		{"cairo_same_day", "Africa/Cairo", "2026-04-24", "2026-04-20T00:00:00+02:00"},
-		{"cairo_day_after", "Africa/Cairo", "2026-04-25", "2026-04-20T00:00:00+02:00"},
+		{"today_cairo_day_before", entryListArgs{}, "Africa/Cairo", "2026-04-23", "2026-04-23T00:00:00+02:00"},
+		{"today_cairo_same_day", entryListArgs{}, "Africa/Cairo", "2026-04-24", "2026-04-24T01:00:00+03:00"},
+		{"today_cairo_day_after", entryListArgs{}, "Africa/Cairo", "2026-04-25", "2026-04-25T00:00:00+03:00"},
+		{"week_cairo_day_before", week, "Africa/Cairo", "2026-04-23", "2026-04-20T00:00:00+02:00"},
+		{"week_cairo_same_day", week, "Africa/Cairo", "2026-04-24", "2026-04-20T00:00:00+02:00"},
+		{"week_cairo_day_after", week, "Africa/Cairo", "2026-04-25", "2026-04-20T00:00:00+02:00"},
+
+		// 00:00 was skipped on Sunday 1 October 2023, so the day before is in another month
+		{"today_asuncion_first_of_month", entryListArgs{}, "America/Asuncion", "2023-10-01", "2023-10-01T01:00:00-03:00"},
 	}
 
 	for _, tc := range tests {
@@ -874,9 +886,9 @@ func TestValidateEntryListArgs_Week_SkippedMidnight(t *testing.T) {
 				t.Fatalf("ParseInLocation(%q): %v", tc.day, err)
 			}
 
-			start, _, err := validateEntryListArgs(entryListArgs{week: true}, now, loc)
+			start, _, err := validateEntryListArgs(tc.args, now, loc)
 			if err != nil {
-				t.Fatalf("validateEntryListArgs() error = %v, want nil", err)
+				t.Fatalf("validateEntryListArgs(%+v) error = %v, want nil", tc.args, err)
 			}
 
 			if got := start.In(loc).Format(time.RFC3339); got != tc.wantStart {

@@ -230,6 +230,57 @@ func TestParseDate_IncludeFullDay(t *testing.T) {
 	}
 }
 
+// Some zones put the clocks forward at midnight, so that day has no 00:00 and starts at 01:00. A
+// date still starts at the day's first moment, and with includeFullDay ends just before the next
+// day's first moment, so neither day loses or gains an hour
+func TestParseDate_SkippedMidnight(t *testing.T) {
+	tests := []struct {
+		name           string
+		zone           string
+		input          string
+		includeFullDay bool
+		want           string // in the zone
+	}{
+		// 00:00 is skipped on 6 September
+		{"santiago_day_before", "America/Santiago", "2026-09-05", false, "2026-09-05T00:00:00-04:00"},
+		{"santiago_day_before_full", "America/Santiago", "2026-09-05", true, "2026-09-05T23:59:59.999999999-04:00"},
+		{"santiago_same_day", "America/Santiago", "2026-09-06", false, "2026-09-06T01:00:00-03:00"},
+		{"santiago_same_day_full", "America/Santiago", "2026-09-06", true, "2026-09-06T23:59:59.999999999-03:00"},
+		{"santiago_day_after", "America/Santiago", "2026-09-07", false, "2026-09-07T00:00:00-03:00"},
+
+		// 00:00 is skipped on 24 April
+		{"cairo_day_before_full", "Africa/Cairo", "2026-04-23", true, "2026-04-23T23:59:59.999999999+02:00"},
+		{"cairo_same_day", "Africa/Cairo", "2026-04-24", false, "2026-04-24T01:00:00+03:00"},
+		{"cairo_same_day_full", "Africa/Cairo", "2026-04-24", true, "2026-04-24T23:59:59.999999999+03:00"},
+
+		// 00:00 was skipped on 1 October 2023, so the day before is in another month
+		{"asuncion_last_of_month_full", "America/Asuncion", "2023-09-30", true, "2023-09-30T23:59:59.999999999-04:00"},
+		{"asuncion_first_of_month", "America/Asuncion", "2023-10-01", false, "2023-10-01T01:00:00-03:00"},
+		{"asuncion_first_of_month_full", "America/Asuncion", "2023-10-01", true, "2023-10-01T23:59:59.999999999-03:00"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			loc, err := time.LoadLocation(tc.zone)
+			if err != nil {
+				t.Fatalf("LoadLocation(%q): %v", tc.zone, err)
+			}
+			want, err := time.Parse(time.RFC3339Nano, tc.want)
+			if err != nil {
+				t.Fatalf("time.Parse(%q): %v", tc.want, err)
+			}
+
+			ti, err := ParseDate(tc.input, loc, tc.includeFullDay)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if !ti.Equal(want) {
+				t.Errorf("got %s, want %s", ti.In(loc).Format(time.RFC3339Nano), tc.want)
+			}
+		})
+	}
+}
+
 func TestParseDate_Error(t *testing.T) {
 	tests := []struct {
 		name  string

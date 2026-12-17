@@ -73,18 +73,34 @@ func ParseAgo(input string, now time.Time) (time.Time, error) {
 
 // ParseDate parses a date string in the format YYYY-MM-DD and returns a UTC time
 func ParseDate(input string, loc *time.Location, includeFullDay bool) (time.Time, error) {
-	parsed, err := time.ParseInLocation("2006-01-02", input, loc)
+	readingAsUTC, err := time.Parse("2006-01-02", input)
 	if err != nil {
 		return time.Time{}, &clierr.Error{Code: clierr.InvalidTime, Message: fmt.Sprintf(`"%s" is not in the required date format, YYYY-MM-DD, e.g. 2026-10-24`, input), Cause: err, Details: map[string]any{"input": input}}
 	}
 
+	wantYear, wantMonth, wantDay := readingAsUTC.Date()
+	result := StartOfDate(wantYear, wantMonth, wantDay, loc)
+
 	if includeFullDay {
 		// include the whole day up to the last nanosecond, don't cut off at midnight
-		parsed = parsed.AddDate(0, 0, 1)
-		parsed = parsed.Add(-1 * time.Nanosecond)
+		wantNextYear, wantNextMonth, wantNextDay := readingAsUTC.AddDate(0, 0, 1).Date()
+		nextDay := StartOfDate(wantNextYear, wantNextMonth, wantNextDay, loc)
+		result = nextDay.Add(-1 * time.Nanosecond)
 	}
 
-	return parsed.UTC(), nil
+	return result.UTC(), nil
+}
+
+// StartOfDate returns the time at the start of the desired day
+func StartOfDate(year int, month time.Month, day int, loc *time.Location) time.Time {
+	date := time.Date(year, month, day, 0, 0, 0, 0, loc)
+	if date.Year() == year && date.Month() == month && date.Day() == day {
+		return date
+	}
+
+	// if date of parsed time doesn't match what we want, it means Go has chosen a time before a zone change
+	_, end := date.ZoneBounds()
+	return end
 }
 
 // ParseDuration reads a duration passed in via --ago or --duration.

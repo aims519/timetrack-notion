@@ -179,7 +179,7 @@ func validateEntryListArgs(ela entryListArgs, now time.Time, loc *time.Location)
 	} else {
 		// default to start of today if not since date provided
 		year, month, day := now.Date()
-		startUTC = time.Date(year, month, day, 0, 0, 0, 0, loc).UTC()
+		startUTC = timeparse.StartOfDate(year, month, day, loc).UTC()
 	}
 
 	if ela.until != "" {

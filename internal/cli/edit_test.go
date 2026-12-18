@@ -48,8 +48,6 @@ func TestUpdateEntry_Success(t *testing.T) {
 		wantEnd         *time.Time
 		wantDescription *string
 	}{
-		// No flags leaves every field as it was
-		{name: "no_changes", entry: editBase(), args: editArgs{}, wantStart: at(9, 0), wantEnd: ptr(at(10, 0)), wantDescription: ptr("writing tests")},
 		{name: "start_wall_clock", entry: editBase(), args: editArgs{start: "08:30"}, wantStart: at(8, 30), wantEnd: ptr(at(10, 0)), wantDescription: ptr("writing tests")},
 		{name: "start_rfc3339", entry: editBase(), args: editArgs{start: "2026-01-01T08:30:00Z"}, wantStart: at(8, 30), wantEnd: ptr(at(10, 0)), wantDescription: ptr("writing tests")},
 		{name: "end", entry: editBase(), args: editArgs{end: "11:00"}, wantStart: at(9, 0), wantEnd: ptr(at(11, 0)), wantDescription: ptr("writing tests")},
@@ -229,6 +227,8 @@ func TestRun_Edit_Errors(t *testing.T) {
 		wantCode clierr.ErrorCode
 	}{
 		{name: "no_entry", args: func(string) []string { return []string{"edit"} }, wantExit: 2, wantCode: clierr.Usage},
+		// Nothing to change (§3.2)
+		{name: "no_flags", args: func(id string) []string { return []string{"edit", id} }, wantExit: 2, wantCode: clierr.Usage},
 		{name: "short_prefix", args: func(id string) []string { return []string{"edit", id[:6]} }, wantExit: 2, wantCode: clierr.Usage},
 		// Not hex, so it can't match a generated ID
 		{name: "unknown_prefix", args: func(string) []string { return []string{"edit", "zzzzzzz", "--description", "reviewing"} }, wantExit: 3, wantCode: clierr.NotFound},
@@ -243,6 +243,14 @@ func TestRun_Edit_Errors(t *testing.T) {
 			t.Setenv("TT_DB", dbPath)
 			t.Setenv("TT_TIMEZONE", "UTC")
 			id := startStoppedEntry(t, "writing tests")
+			var before time.Time
+			onStore(t, dbPath, func(st *store.Store) {
+				e, err := st.EntryByIDPrefix(t.Context(), store.DefaultContextID, id)
+				if err != nil {
+					t.Fatalf("EntryByIDPrefix(): %v", err)
+				}
+				before = e.UpdatedAt
+			})
 
 			args := tc.args(id)
 			code, stdout, stderr := runTT(t, args...)
@@ -278,6 +286,10 @@ func TestRun_Edit_Errors(t *testing.T) {
 				}
 				if e.EndUTC == nil || !e.EndUTC.Equal(time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)) {
 					t.Errorf("end want unchanged 10:00, got %v", e.EndUTC)
+				}
+				// A write bumps updated_at even when no field changes
+				if !e.UpdatedAt.Equal(before) {
+					t.Errorf("updated_at want unchanged %v, got %v", before, e.UpdatedAt)
 				}
 			})
 		})

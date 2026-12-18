@@ -47,6 +47,7 @@ func TestUpdateEntry_Success(t *testing.T) {
 		wantStart       time.Time
 		wantEnd         *time.Time
 		wantDescription *string
+		wantTask        *string // nil means the entry's own task, unchanged
 	}{
 		{name: "start_wall_clock", entry: editBase(), args: editArgs{start: "08:30"}, wantStart: at(8, 30), wantEnd: ptr(at(10, 0)), wantDescription: ptr("writing tests")},
 		{name: "start_rfc3339", entry: editBase(), args: editArgs{start: "2026-01-01T08:30:00Z"}, wantStart: at(8, 30), wantEnd: ptr(at(10, 0)), wantDescription: ptr("writing tests")},
@@ -60,6 +61,10 @@ func TestUpdateEntry_Success(t *testing.T) {
 		// Descriptions are at most 2000 characters, counted as characters, not bytes (§3.2)
 		{name: "description_at_limit", entry: editBase(), args: editArgs{description: strings.Repeat("x", 2000), updateDescription: true}, wantStart: at(9, 0), wantEnd: ptr(at(10, 0)), wantDescription: ptr(strings.Repeat("x", 2000))},
 		{name: "description_at_limit_multibyte", entry: editBase(), args: editArgs{description: strings.Repeat("é", 2000), updateDescription: true}, wantStart: at(9, 0), wantEnd: ptr(at(10, 0)), wantDescription: ptr(strings.Repeat("é", 2000))},
+		{name: "task_on_unattached_entry", entry: unattached(editBase()), args: editArgs{taskPageID: ptr("new_task")}, wantStart: at(9, 0), wantEnd: ptr(at(10, 0)), wantDescription: ptr("writing tests"), wantTask: ptr("new_task")},
+		{name: "replace_task", entry: editBase(), args: editArgs{taskPageID: ptr("new_task")}, wantStart: at(9, 0), wantEnd: ptr(at(10, 0)), wantDescription: ptr("writing tests"), wantTask: ptr("new_task")},
+		// Clearing the description is fine when the same edit adds a task (§3.2)
+		{name: "clear_description_with_new_task", entry: unattached(editBase()), args: editArgs{updateDescription: true, taskPageID: ptr("new_task")}, wantStart: at(9, 0), wantEnd: ptr(at(10, 0)), wantTask: ptr("new_task")},
 		// --description "" clears it, to nil rather than "", when the entry has a task (§3.2)
 		{name: "clear_description_with_task", entry: editBase(), args: editArgs{updateDescription: true}, wantStart: at(9, 0), wantEnd: ptr(at(10, 0))},
 	}
@@ -94,8 +99,15 @@ func TestUpdateEntry_Success(t *testing.T) {
 			if got.ID != tc.entry.ID {
 				t.Errorf("ID want %q, got %q", tc.entry.ID, got.ID)
 			}
-			if (got.TaskPageID == nil) != (tc.entry.TaskPageID == nil) {
-				t.Errorf("TaskPageID want %v, got %v", tc.entry.TaskPageID, got.TaskPageID)
+			wantTask := tc.entry.TaskPageID
+			if tc.wantTask != nil {
+				wantTask = tc.wantTask
+			}
+			switch {
+			case wantTask == nil && got.TaskPageID != nil:
+				t.Errorf("TaskPageID want nil, got %q", *got.TaskPageID)
+			case wantTask != nil && (got.TaskPageID == nil || *got.TaskPageID != *wantTask):
+				t.Errorf("TaskPageID want %q, got %v", *wantTask, got.TaskPageID)
 			}
 		})
 	}
@@ -150,6 +162,9 @@ type editOutput struct {
 		Start       string  `json:"start"`
 		End         *string `json:"end"`
 		SyncState   string  `json:"sync_state"`
+		Task        *struct {
+			PageID string `json:"page_id"`
+		} `json:"task"`
 	} `json:"entry"`
 	Warnings []any `json:"warnings"`
 }
@@ -325,6 +340,186 @@ func TestRun_Edit_Errors(t *testing.T) {
 					t.Errorf("end want unchanged 10:00, got %v", e.EndUTC)
 				}
 				// A write bumps updated_at even when no field changes
+				if !e.UpdatedAt.Equal(before) {
+					t.Errorf("updated_at want unchanged %v, got %v", before, e.UpdatedAt)
+				}
+			})
+		})
+	}
+}
+
+const editOtherTaskID = "7777777777777777777777777f654321"
+
+// seedEditTasks connects the context and caches two open tasks: attachTaskID with order 1
+// (short ID 123456) and editOtherTaskID with order 2
+func seedEditTasks(t *testing.T, dbPath string) {
+	t.Helper()
+
+	seedConnectedContext(t, dbPath)
+	edited := time.Date(2026, 11, 3, 8, 0, 0, 0, time.UTC)
+	onStore(t, dbPath, func(st *store.Store) {
+		tasks := []store.Task{
+			{ContextID: store.DefaultContextID, PageID: attachTaskID, Name: "Write tests", SortOrder: ptr(1.0), LastEditedTime: edited},
+			{ContextID: store.DefaultContextID, PageID: editOtherTaskID, Name: "Review", SortOrder: ptr(2.0), LastEditedTime: edited},
+		}
+		if _, err := st.RefreshTasks(t.Context(), tasks, edited, true); err != nil {
+			t.Fatalf("RefreshTasks(): %v", err)
+		}
+	})
+}
+
+func TestRun_Edit_Task(t *testing.T) {
+	tests := []struct {
+		name      string
+		startTask string // --task for the entry's start, none if empty
+		args      []string
+		wantTask  string
+		wantDesc  *string
+	}{
+		// Any task selector works, as for attach (§3.1)
+		{name: "full_page_id", args: []string{"--task", attachTaskID}, wantTask: attachTaskID, wantDesc: ptr("writing tests")},
+		{name: "short_id", args: []string{"--task", "123456"}, wantTask: attachTaskID, wantDesc: ptr("writing tests")},
+		{name: "order_number", args: []string{"--task", "1"}, wantTask: attachTaskID, wantDesc: ptr("writing tests")},
+		{name: "replaces_task", startTask: "1", args: []string{"--task", "2"}, wantTask: editOtherTaskID, wantDesc: ptr("writing tests")},
+		// The entry has no task, but this edit adds one, so the description can go (§3.2)
+		{name: "clear_description_with_new_task", args: []string{"--task", "1", "--description", ""}, wantTask: attachTaskID},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "test.db")
+			t.Setenv("TT_DB", dbPath)
+			t.Setenv("TT_TIMEZONE", "UTC")
+			seedEditTasks(t, dbPath)
+
+			startArgs := []string{"start", "writing tests", "--at", "2026-01-01T09:00:00Z"}
+			if tc.startTask != "" {
+				startArgs = append(startArgs, "--task", tc.startTask)
+			}
+			code, stdout, stderr := runTT(t, startArgs...)
+			if code != 0 {
+				t.Fatalf("start = %d, want 0 (stderr: %q)", code, stderr)
+			}
+			var started startOutput
+			if err := json.Unmarshal(stdout, &started); err != nil {
+				t.Fatalf("unable to decode start output %q: %v", stdout, err)
+			}
+
+			args := append([]string{"edit", started.Entry.ID}, tc.args...)
+			code, stdout, stderr = runTT(t, args...)
+			if code != 0 {
+				t.Fatalf("Run(%v) = %d, want 0 (stderr: %q)", args, code, stderr)
+			}
+
+			var got editOutput
+			if err := json.Unmarshal(stdout, &got); err != nil {
+				t.Fatalf("unable to decode edit output %q: %v", stdout, err)
+			}
+			if got.Entry.Task == nil || got.Entry.Task.PageID != tc.wantTask {
+				t.Errorf("entry.task.page_id want %q, got %+v", tc.wantTask, got.Entry.Task)
+			}
+			switch {
+			case tc.wantDesc == nil && got.Entry.Description != nil:
+				t.Errorf("entry.description want null, got %q", *got.Entry.Description)
+			case tc.wantDesc != nil && (got.Entry.Description == nil || *got.Entry.Description != *tc.wantDesc):
+				t.Errorf("entry.description want %q, got %v", *tc.wantDesc, got.Entry.Description)
+			}
+			if got.Entry.SyncState != "pending" {
+				t.Errorf("entry.sync_state want %q, got %q", "pending", got.Entry.SyncState)
+			}
+		})
+	}
+}
+
+func TestRun_Edit_TaskErrors(t *testing.T) {
+	tests := []struct {
+		name         string
+		connected    bool // seed the context and tasks; otherwise it's local-only
+		sharedOrder  bool // also cache a second task with order 1
+		task         string
+		wantExit     int
+		wantCode     clierr.ErrorCode
+		wantSelector string // details.selector, if the error has one
+	}{
+		// --task needs a connected context (§4)
+		{name: "local_only", task: "1", wantExit: 5, wantCode: clierr.NotInitialised},
+		// The selector is reported as typed (§8)
+		{name: "not_found", connected: true, task: "99", wantExit: 3, wantCode: clierr.NotFound, wantSelector: "99"},
+		{name: "ambiguous_order", connected: true, sharedOrder: true, task: "1", wantExit: 3, wantCode: clierr.AmbiguousSelector, wantSelector: "1"},
+		// An empty selector changes nothing, so it's refused like an empty --start or --end
+		{name: "empty_task", connected: true, task: "", wantExit: 2, wantCode: clierr.Usage},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "test.db")
+			t.Setenv("TT_DB", dbPath)
+			t.Setenv("TT_TIMEZONE", "UTC")
+			if tc.connected {
+				seedEditTasks(t, dbPath)
+			}
+			if tc.sharedOrder {
+				edited := time.Date(2026, 11, 3, 8, 0, 0, 0, time.UTC)
+				onStore(t, dbPath, func(st *store.Store) {
+					tasks := []store.Task{
+						{ContextID: store.DefaultContextID, PageID: attachTaskID, Name: "Write tests", SortOrder: ptr(1.0), LastEditedTime: edited},
+						{ContextID: store.DefaultContextID, PageID: editOtherTaskID, Name: "Review", SortOrder: ptr(1.0), LastEditedTime: edited},
+					}
+					if _, err := st.RefreshTasks(t.Context(), tasks, edited, true); err != nil {
+						t.Fatalf("RefreshTasks(): %v", err)
+					}
+				})
+			}
+			id := startStoppedEntry(t, "writing tests")
+			var before time.Time
+			onStore(t, dbPath, func(st *store.Store) {
+				e, err := st.EntryByIDPrefix(t.Context(), store.DefaultContextID, id)
+				if err != nil {
+					t.Fatalf("EntryByIDPrefix(): %v", err)
+				}
+				before = e.UpdatedAt
+			})
+
+			args := []string{"edit", id, "--task", tc.task}
+			code, stdout, stderr := runTT(t, args...)
+			if code != tc.wantExit {
+				t.Errorf("Run(%v) = %d, want %d (stderr: %q)", args, code, tc.wantExit, stderr)
+			}
+			if len(stdout) != 0 {
+				t.Errorf("Run(%v) wrote to stdout on failure: %q", args, stdout)
+			}
+
+			var doc struct {
+				Error struct {
+					Code    string `json:"code"`
+					Details struct {
+						Selector   string `json:"selector"`
+						Candidates []any  `json:"candidates"`
+					} `json:"details"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(stderr, &doc); err != nil {
+				t.Fatalf("unable to decode error document %q: %v", stderr, err)
+			}
+			if doc.Error.Code != string(tc.wantCode) {
+				t.Errorf("error code want %q, got %q", tc.wantCode, doc.Error.Code)
+			}
+			if doc.Error.Details.Selector != tc.wantSelector {
+				t.Errorf("error.details.selector want %q, got %q", tc.wantSelector, doc.Error.Details.Selector)
+			}
+			if tc.wantCode == clierr.AmbiguousSelector && len(doc.Error.Details.Candidates) != 2 {
+				t.Errorf("error.details.candidates want 2, got %d", len(doc.Error.Details.Candidates))
+			}
+
+			// Nothing was written: the entry still has no task
+			onStore(t, dbPath, func(st *store.Store) {
+				e, err := st.EntryByIDPrefix(t.Context(), store.DefaultContextID, id)
+				if err != nil {
+					t.Fatalf("EntryByIDPrefix(): %v", err)
+				}
+				if e.TaskPageID != nil {
+					t.Errorf("task want unchanged (none), got %q", *e.TaskPageID)
+				}
 				if !e.UpdatedAt.Equal(before) {
 					t.Errorf("updated_at want unchanged %v, got %v", before, e.UpdatedAt)
 				}

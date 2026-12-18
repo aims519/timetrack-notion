@@ -63,7 +63,16 @@ func newEditCmd(a *app) *cobra.Command {
 				return err
 			}
 
-			if ea.taskSelector != "" {
+			if cmd.Flag("task").Changed {
+				if ea.taskSelector == "" {
+					return &clierr.Error{Code: clierr.Usage, Message: "a selector must be provided with the --task flag"}
+				}
+
+				err = requireConnectedContext(cmd.Context(), a.db, store.DefaultContextID)
+				if err != nil {
+					return err
+				}
+
 				ea.taskPageID, err = resolveTaskPageIDFromSelector(cmd.Context(), a.db, ea.taskSelector, shortIDMap)
 				if err != nil {
 					return err
@@ -141,8 +150,12 @@ func updateEntry(e store.Entry, updates editArgs, nowLocal time.Time, loc *time.
 		return store.Entry{}, &clierr.Error{Code: clierr.InvalidTime, Message: "entry end time cannot be equal to its start time", Details: map[string]any{"input": result.StartUTC}}
 	}
 
-	// description can only be updated to nil if the entry had a task attached
-	if updates.updateDescription && updates.description == "" && e.TaskPageID == nil {
+	if updates.taskPageID != nil {
+		result.TaskPageID = updates.taskPageID
+	}
+
+	// description can only be updated to nil if the entry has a task attached
+	if updates.updateDescription && updates.description == "" && result.TaskPageID == nil {
 		return store.Entry{}, &clierr.Error{Code: clierr.Usage, Message: "entry has no task attached, cannot set its description to NULL"}
 	} else if updates.description == "" && updates.updateDescription {
 		result.Description = nil
@@ -151,10 +164,6 @@ func updateEntry(e store.Entry, updates editArgs, nowLocal time.Time, loc *time.
 			return store.Entry{}, &clierr.Error{Code: clierr.Usage, Message: fmt.Sprintf("entry descriptions can only be up to %v characters long", store.MaxAllowedEntryDescriptionLength)}
 		}
 		result.Description = &updates.description
-	}
-
-	if updates.taskPageID != nil {
-		result.TaskPageID = updates.taskPageID
 	}
 
 	result.UpdatedAt = nowLocal.UTC()

@@ -227,6 +227,8 @@ func TestRun_Edit_Errors(t *testing.T) {
 		wantCode clierr.ErrorCode
 	}{
 		{name: "no_entry", args: func(string) []string { return []string{"edit"} }, wantExit: 2, wantCode: clierr.Usage},
+		// One entry at a time; Cobra's own argument errors would come out as internal
+		{name: "two_entries", args: func(id string) []string { return []string{"edit", id, id, "--description", "reviewing"} }, wantExit: 2, wantCode: clierr.Usage},
 		// Nothing to change (§3.2)
 		{name: "no_flags", args: func(id string) []string { return []string{"edit", id} }, wantExit: 2, wantCode: clierr.Usage},
 		// An empty time changes nothing, so it's refused rather than ignored, even alongside

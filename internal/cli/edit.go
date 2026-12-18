@@ -29,10 +29,9 @@ func newEditCmd(a *app) *cobra.Command {
 		Example: "edit 3e928f7 --description \"updated description\"",
 		Short:   "edit an existing entry",
 		Long:    "an entry is selected using its unique UUID prefix of at least 7 characters",
-		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 {
-				return &clierr.Error{Code: clierr.Usage, Message: "an [entry] ID prefix argument is required"}
+				return &clierr.Error{Code: clierr.Usage, Message: "a single [entry] ID prefix argument is required"}
 			} else {
 				ea.idPrefix = args[0]
 			}

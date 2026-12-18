@@ -45,6 +45,14 @@ func newEditCmd(a *app) *cobra.Command {
 				return &clierr.Error{Code: clierr.Usage, Message: "at least one change must be provided when editing an entry"}
 			}
 
+			if cmd.Flag("start").Changed && ea.start == "" {
+				return &clierr.Error{Code: clierr.Usage, Message: "a value for --start must be provided"}
+			}
+
+			if cmd.Flag("end").Changed && ea.end == "" {
+				return &clierr.Error{Code: clierr.Usage, Message: "a value for --end must be provided"}
+			}
+
 			ea.updateDescription = cmd.Flag("description").Changed
 
 			shortIDMap, err := buildShortIDMap(cmd.Context(), a.db)

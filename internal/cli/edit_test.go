@@ -229,6 +229,12 @@ func TestRun_Edit_Errors(t *testing.T) {
 		{name: "no_entry", args: func(string) []string { return []string{"edit"} }, wantExit: 2, wantCode: clierr.Usage},
 		// Nothing to change (§3.2)
 		{name: "no_flags", args: func(id string) []string { return []string{"edit", id} }, wantExit: 2, wantCode: clierr.Usage},
+		// An empty time changes nothing, so it's refused rather than ignored, even alongside
+		// a real change
+		{name: "empty_start", args: func(id string) []string { return []string{"edit", id, "--start", ""} }, wantExit: 2, wantCode: clierr.Usage},
+		{name: "empty_end", args: func(id string) []string { return []string{"edit", id, "--end", ""} }, wantExit: 2, wantCode: clierr.Usage},
+		{name: "empty_start_with_description", args: func(id string) []string { return []string{"edit", id, "--start", "", "--description", "reviewing"} }, wantExit: 2, wantCode: clierr.Usage},
+		{name: "empty_end_with_start", args: func(id string) []string { return []string{"edit", id, "--start", "2026-01-01T09:15:00Z", "--end", ""} }, wantExit: 2, wantCode: clierr.Usage},
 		{name: "short_prefix", args: func(id string) []string { return []string{"edit", id[:6]} }, wantExit: 2, wantCode: clierr.Usage},
 		// Not hex, so it can't match a generated ID
 		{name: "unknown_prefix", args: func(string) []string { return []string{"edit", "zzzzzzz", "--description", "reviewing"} }, wantExit: 3, wantCode: clierr.NotFound},

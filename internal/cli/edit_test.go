@@ -57,6 +57,9 @@ func TestUpdateEntry_Success(t *testing.T) {
 		{name: "running_entry_start", entry: running(editBase()), args: editArgs{start: "08:30"}, wantStart: at(8, 30), wantDescription: ptr("writing tests")},
 		{name: "description", entry: editBase(), args: editArgs{description: "reviewing", updateDescription: true}, wantStart: at(9, 0), wantEnd: ptr(at(10, 0)), wantDescription: ptr("reviewing")},
 		{name: "description_on_unattached_entry", entry: unattached(editBase()), args: editArgs{description: "reviewing", updateDescription: true}, wantStart: at(9, 0), wantEnd: ptr(at(10, 0)), wantDescription: ptr("reviewing")},
+		// Descriptions are at most 2000 characters, counted as characters, not bytes (§3.2)
+		{name: "description_at_limit", entry: editBase(), args: editArgs{description: strings.Repeat("x", 2000), updateDescription: true}, wantStart: at(9, 0), wantEnd: ptr(at(10, 0)), wantDescription: ptr(strings.Repeat("x", 2000))},
+		{name: "description_at_limit_multibyte", entry: editBase(), args: editArgs{description: strings.Repeat("é", 2000), updateDescription: true}, wantStart: at(9, 0), wantEnd: ptr(at(10, 0)), wantDescription: ptr(strings.Repeat("é", 2000))},
 		// --description "" clears it, to nil rather than "", when the entry has a task (§3.2)
 		{name: "clear_description_with_task", entry: editBase(), args: editArgs{updateDescription: true}, wantStart: at(9, 0), wantEnd: ptr(at(10, 0))},
 	}
@@ -118,6 +121,8 @@ func TestUpdateEntry_Error(t *testing.T) {
 		{name: "start_at_end", entry: editBase(), args: editArgs{start: "10:00"}, wantCode: clierr.InvalidTime},
 		// --end can't be set on a running entry; that's stop --at (§3.2)
 		{name: "end_on_running_entry", entry: running(editBase()), args: editArgs{end: "11:00"}, wantCode: clierr.Usage},
+		{name: "description_too_long", entry: editBase(), args: editArgs{description: strings.Repeat("x", 2001), updateDescription: true}, wantCode: clierr.Usage},
+		{name: "description_too_long_multibyte", entry: editBase(), args: editArgs{description: strings.Repeat("é", 2001), updateDescription: true}, wantCode: clierr.Usage},
 		// An entry needs a description, a task, or both (§3.2)
 		{name: "clear_description_without_task", entry: unattached(editBase()), args: editArgs{updateDescription: true}, wantCode: clierr.Usage},
 	}
@@ -219,6 +224,28 @@ func TestRun_Edit(t *testing.T) {
 	}
 }
 
+// A description of exactly 2000 characters is stored whole, even when it's more than 2000
+// bytes: the database's limit counts characters too
+func TestRun_Edit_DescriptionAtLimit(t *testing.T) {
+	t.Setenv("TT_DB", filepath.Join(t.TempDir(), "test.db"))
+	t.Setenv("TT_TIMEZONE", "UTC")
+	id := startStoppedEntry(t, "writing tests")
+	description := strings.Repeat("é", 2000)
+
+	code, stdout, stderr := runTT(t, "edit", id, "--description", description)
+	if code != 0 {
+		t.Fatalf("edit = %d, want 0 (stderr: %q)", code, stderr)
+	}
+
+	var got editOutput
+	if err := json.Unmarshal(stdout, &got); err != nil {
+		t.Fatalf("unable to decode edit output: %v", err)
+	}
+	if got.Entry.Description == nil || *got.Entry.Description != description {
+		t.Errorf("entry.description want %d characters, got %v", 2000, got.Entry.Description)
+	}
+}
+
 func TestRun_Edit_Errors(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -241,6 +268,8 @@ func TestRun_Edit_Errors(t *testing.T) {
 		// Not hex, so it can't match a generated ID
 		{name: "unknown_prefix", args: func(string) []string { return []string{"edit", "zzzzzzz", "--description", "reviewing"} }, wantExit: 3, wantCode: clierr.NotFound},
 		{name: "end_before_start", args: func(id string) []string { return []string{"edit", id, "--end", "2026-01-01T08:00:00Z"} }, wantExit: 2, wantCode: clierr.InvalidTime},
+		// Refused before the database's own limit, which would come out as internal
+		{name: "description_too_long", args: func(id string) []string { return []string{"edit", id, "--description", strings.Repeat("x", 2001)} }, wantExit: 2, wantCode: clierr.Usage},
 		// The entry has no task, so clearing its description would leave it with neither (§3.2)
 		{name: "clear_description_without_task", args: func(id string) []string { return []string{"edit", id, "--description", ""} }, wantExit: 2, wantCode: clierr.Usage},
 	}

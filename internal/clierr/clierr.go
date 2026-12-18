@@ -24,6 +24,9 @@ const (
 	DatabaseUnusable     ErrorCode = "database_unusable"
 	Offline              ErrorCode = "offline"
 	Internal             ErrorCode = "internal"
+
+	// EntryChanged signifies that an entry has been updated in the period between when an edit was triggered and actually written to the store
+	EntryChanged ErrorCode = "entry_changed"
 )
 
 const internalErrorExitCode = 10
@@ -46,6 +49,7 @@ var errorCodeExits = map[ErrorCode]int{
 	TimerRunning:   4,
 	NoTimerRunning: 4,
 	SyncBusy:       4,
+	EntryChanged:   4,
 
 	// Config, auth or local store problem
 	NotInitialised:   5,

@@ -60,60 +60,6 @@ func resolveEntry(ctx context.Context, tx *sql.Tx, prefix, dbPath string) (uuid.
 	return uuid.Nil, &clierr.Error{Code: clierr.NotFound, Message: "unable to find matching entry for task attachment"}
 }
 
-// entryByIDPrefix attempts to look up an entry using an ID prefix
-func entryByIDPrefix(ctx context.Context, tx *sql.Tx, prefix, dbPath, contextID string) (uuid.UUID, error) {
-	rows, err := tx.QueryContext(ctx, `
-		SELECT id,
-		description,
-		start_utc,
-		end_utc,
-		task_page_id,
-		tasks.name,
-		entries.entry_page_id,
-		entries.sync_state,
-		entries.sync_error,
-		entries.sync_error_code,
-		entries.updated_at,
-		entries.deleted_at
-		FROM entries
-		LEFT JOIN tasks ON entries.task_page_id = tasks.page_id
-			AND tasks.context_id = entries.context_id
-		WHERE entries.context_id = ?1
-		AND substr(id, 1, length(?2)) = ?2
-		AND entries.deleted_at IS NULL
-		ORDER BY start_utc DESC, id DESC
-	`, contextID, prefix)
-	if err != nil {
-		return uuid.Nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries by ID prefix: " + err.Error(), Cause: err, Details: map[string]any{"path": dbPath}}
-	}
-	defer func() { _ = rows.Close() }()
-
-	var candidates []Entry
-	for rows.Next() {
-		e, err := scanEntry(rows)
-		if err != nil {
-			return uuid.Nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries by ID prefix: " + err.Error(), Cause: err, Details: map[string]any{"path": dbPath}}
-		}
-		candidates = append(candidates, e)
-	}
-	if err := rows.Err(); err != nil {
-		return uuid.Nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries by ID prefix", Cause: err, Details: map[string]any{"path": dbPath}}
-	}
-
-	switch len(candidates) {
-	case 0:
-		return uuid.Nil, &clierr.Error{Code: clierr.NotFound, Message: "unable to find matching entry with ID prefix", Details: map[string]any{"selector": prefix}}
-	case 1:
-		entryID, err := uuid.Parse(candidates[0].ID)
-		if err != nil {
-			return uuid.Nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to parse entry ID in lookup", Cause: err, Details: map[string]any{"path": dbPath}}
-		}
-		return entryID, nil
-	default:
-		return uuid.Nil, &AmbiguousEntryError{Candidates: candidates}
-	}
-}
-
 // mostRecentEntry attempts to look up the most recently started entry in the event a running
 // entry was not found
 func mostRecentEntry(ctx context.Context, tx *sql.Tx, dbPath, contextID string) (uuid.UUID, bool, error) {

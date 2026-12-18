@@ -16,3 +16,6 @@ type Entry struct {
 	UpdatedAt     time.Time
 	DeletedAt     *time.Time
 }
+
+// MaxAllowedEntryDescriptionLength is the max number of characters an entry description can contain
+const MaxAllowedEntryDescriptionLength = 2000

@@ -57,6 +57,7 @@ func newRootCmd(a *app) *cobra.Command {
 	rootCmd.AddCommand(newAttachCmd(a))
 	rootCmd.AddCommand(newSyncCmd(a))
 	rootCmd.AddCommand(newEntryListCmd(a))
+	rootCmd.AddCommand(newEditCmd(a))
 
 	return rootCmd
 }

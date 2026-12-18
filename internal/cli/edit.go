@@ -19,6 +19,8 @@ type editArgs struct {
 	updateDescription bool
 	start             string
 	end               string
+	taskSelector      string
+	taskPageID        *string
 }
 
 // newEditCmd builds and returns the tt edit command with associated flags
@@ -42,7 +44,7 @@ func newEditCmd(a *app) *cobra.Command {
 			}
 
 			// check at least one flag has been provided
-			if !cmd.Flag("description").Changed && !cmd.Flag("start").Changed && !cmd.Flag("end").Changed {
+			if !cmd.Flag("description").Changed && !cmd.Flag("start").Changed && !cmd.Flag("end").Changed && !cmd.Flag("task").Changed {
 				return &clierr.Error{Code: clierr.Usage, Message: "at least one change must be provided when editing an entry"}
 			}
 
@@ -59,6 +61,13 @@ func newEditCmd(a *app) *cobra.Command {
 			shortIDMap, err := buildShortIDMap(cmd.Context(), a.db)
 			if err != nil {
 				return err
+			}
+
+			if ea.taskSelector != "" {
+				ea.taskPageID, err = resolveTaskPageIDFromSelector(cmd.Context(), a.db, ea.taskSelector, shortIDMap)
+				if err != nil {
+					return err
+				}
 			}
 
 			loc, err := timeparse.CurrentLocation()
@@ -91,6 +100,7 @@ func newEditCmd(a *app) *cobra.Command {
 	editCmd.Flags().StringVar(&ea.description, "description", "", "update the description of the given entry, tasks that are unattached cannot have a nil description")
 	editCmd.Flags().StringVar(&ea.start, "start", "", "update the start time of the given entry, can be today in HH:MM format or RFC3339 (YYYY-MM-DDTHH:mm:ss)")
 	editCmd.Flags().StringVar(&ea.end, "end", "", "update the end time of a stopped entry, can be today in HH:MM format or RFC3339 (YYYY-MM-DDTHH:mm:ss)")
+	editCmd.Flags().StringVar(&ea.taskSelector, "task", "", "sets the attached task of the entry, select using order number, short ID, or full page ID")
 
 	return editCmd
 }
@@ -141,6 +151,10 @@ func updateEntry(e store.Entry, updates editArgs, nowLocal time.Time, loc *time.
 			return store.Entry{}, &clierr.Error{Code: clierr.Usage, Message: fmt.Sprintf("entry descriptions can only be up to %v characters long", store.MaxAllowedEntryDescriptionLength)}
 		}
 		result.Description = &updates.description
+	}
+
+	if updates.taskPageID != nil {
+		result.TaskPageID = updates.taskPageID
 	}
 
 	result.UpdatedAt = nowLocal.UTC()

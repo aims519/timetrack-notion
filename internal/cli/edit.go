@@ -137,8 +137,8 @@ func updateEntry(e store.Entry, updates editArgs, nowLocal time.Time, loc *time.
 	} else if updates.description == "" && updates.updateDescription {
 		result.Description = nil
 	} else if updates.updateDescription {
-		if count := len([]rune(updates.description)); count > store.MaxEntryDescriptionLength {
-			return store.Entry{}, &clierr.Error{Code: clierr.Usage, Message: fmt.Sprintf("entry descriptions can only be up to %v characters long", store.MaxEntryDescriptionLength)}
+		if count := len([]rune(updates.description)); count > store.MaxAllowedEntryDescriptionLength {
+			return store.Entry{}, &clierr.Error{Code: clierr.Usage, Message: fmt.Sprintf("entry descriptions can only be up to %v characters long", store.MaxAllowedEntryDescriptionLength)}
 		}
 		result.Description = &updates.description
 	}

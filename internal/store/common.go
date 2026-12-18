@@ -14,6 +14,77 @@ import (
 // DefaultContextID is the only context in v1; more than one context is deferred
 const DefaultContextID = "00000000-0000-0000-0000-000000000000"
 
+// EntryByIDPrefix attempts to look up and return an Entry from the store using its ID prefix.
+// If the results are ambiguous, a set of candidate entries are returned in an AmbiguousEntryError
+func (s *Store) EntryByIDPrefix(ctx context.Context, contextID string, idPrefix string) (Entry, error) {
+	tx, err := s.connectionPool.BeginTx(ctx, nil)
+	if err != nil {
+		return Entry{}, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "can't begin transaction", Cause: err, Details: map[string]any{"path": s.dbPath}}
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	id, err := entryByIDPrefix(ctx, tx, idPrefix, s.dbPath, contextID)
+	if err != nil {
+		return Entry{}, err
+	}
+
+	return scanEntryRow(ctx, tx, id)
+}
+
+// entryByIDPrefix attempts to look up an entry using an ID prefix
+func entryByIDPrefix(ctx context.Context, tx *sql.Tx, prefix, dbPath, contextID string) (uuid.UUID, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id,
+		description,
+		start_utc,
+		end_utc,
+		task_page_id,
+		tasks.name,
+		entries.entry_page_id,
+		entries.sync_state,
+		entries.sync_error,
+		entries.sync_error_code,
+		entries.updated_at,
+		entries.deleted_at
+		FROM entries
+		LEFT JOIN tasks ON entries.task_page_id = tasks.page_id
+			AND tasks.context_id = entries.context_id
+		WHERE entries.context_id = ?1
+		AND substr(id, 1, length(?2)) = ?2
+		AND entries.deleted_at IS NULL
+		ORDER BY start_utc DESC, id DESC
+	`, contextID, prefix)
+	if err != nil {
+		return uuid.Nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries by ID prefix: " + err.Error(), Cause: err, Details: map[string]any{"path": dbPath}}
+	}
+	defer func() { _ = rows.Close() }()
+
+	var candidates []Entry
+	for rows.Next() {
+		e, err := scanEntry(rows)
+		if err != nil {
+			return uuid.Nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries by ID prefix: " + err.Error(), Cause: err, Details: map[string]any{"path": dbPath}}
+		}
+		candidates = append(candidates, e)
+	}
+	if err := rows.Err(); err != nil {
+		return uuid.Nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to query entries by ID prefix", Cause: err, Details: map[string]any{"path": dbPath}}
+	}
+
+	switch len(candidates) {
+	case 0:
+		return uuid.Nil, &clierr.Error{Code: clierr.NotFound, Message: "unable to find matching entry with ID prefix", Details: map[string]any{"selector": prefix}}
+	case 1:
+		entryID, err := uuid.Parse(candidates[0].ID)
+		if err != nil {
+			return uuid.Nil, &clierr.Error{Code: clierr.DatabaseUnusable, Message: "unable to parse entry ID in lookup", Cause: err, Details: map[string]any{"path": dbPath}}
+		}
+		return entryID, nil
+	default:
+		return uuid.Nil, &AmbiguousEntryError{Candidates: candidates}
+	}
+}
+
 // tryStopRunningEntry stops the running entry at endUTC, if there is one, and returns its ID.
 // It returns uuid.Nil when no entry is running, and invalid_time if endUTC isn't after its start
 func tryStopRunningEntry(ctx context.Context, tx *sql.Tx, endUTC, nowUTC time.Time, dbPath string) (uuid.UUID, error) {

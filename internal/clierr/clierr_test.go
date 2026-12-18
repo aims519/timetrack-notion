@@ -24,6 +24,7 @@ func TestExitCode_ReturnsExpectedCodes(t *testing.T) {
 		{TimerRunning, 4},
 		{NoTimerRunning, 4},
 		{SyncBusy, 4},
+		{EntryChanged, 4},
 		{NotInitialised, 5},
 		{NoToken, 5},
 		{AccessDenied, 5},

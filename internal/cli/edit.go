@@ -41,6 +41,7 @@ func newEditCmd(a *app) *cobra.Command {
 				return &clierr.Error{Code: clierr.Usage, Message: "entry ID prefix cannot be empty and must be at least 7 characters long"}
 			}
 
+			// check at least one flag has been provided
 			if !cmd.Flag("description").Changed && !cmd.Flag("start").Changed && !cmd.Flag("end").Changed {
 				return &clierr.Error{Code: clierr.Usage, Message: "at least one change must be provided when editing an entry"}
 			}

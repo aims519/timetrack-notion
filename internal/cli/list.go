@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"fmt"
 	"time"
 
@@ -79,7 +78,7 @@ func newEntryListCmd(a *app) *cobra.Command {
 
 			var taskPageID *string
 			if ela.task != "" {
-				taskPageID, err = resolveListTaskFilterPageID(cmd.Context(), a.db, ela, shortIDMap)
+				taskPageID, err = resolveTaskPageIDFromSelector(cmd.Context(), a.db, ela.task, shortIDMap)
 				if err != nil {
 					return err
 				}
@@ -196,19 +195,4 @@ func validateEntryListArgs(ela entryListArgs, now time.Time, loc *time.Location)
 	}
 
 	return startUTC, endUTC, nil
-}
-
-// resolveListTaskFilterPageID attempts to match the user-provided task selector string to a task page ID via a store lookup
-func resolveListTaskFilterPageID(ctx context.Context, s *store.Store, ela entryListArgs, shortIDMap map[string]string) (*string, error) {
-	taskSelector, err := buildTaskSelector(ela.task, true, shortIDMap) // include tasks marked as done
-	if err != nil {
-		return nil, handleTaskErrors(err, shortIDMap, ela.task, "")
-	}
-
-	taskPageID, err := s.ResolveTask(ctx, taskSelector)
-	if err != nil {
-		return nil, handleTaskErrors(err, shortIDMap, ela.task, "")
-	}
-
-	return taskPageID, nil
 }

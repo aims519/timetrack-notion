@@ -2,9 +2,7 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"time"
 
 	"github.com/aims519/timetrack-notion/internal/clierr"
@@ -63,7 +61,14 @@ func newStartCmd(a *app) *cobra.Command {
 				return err
 			}
 
-			taskPageID, err := resolveStartTaskPageID(cmd.Context(), a.db, sa, shortIDMap, cmd.InOrStdin(), cmd.ErrOrStderr(), canPrompt)
+			opts := taskLookupOptions{
+				allTasks:    sa.allTasks,
+				pick:        sa.pickTask,
+				selector:    sa.taskSelector,
+				commandName: "start",
+				canPrompt:   canPrompt,
+			}
+			taskPageID, err := resolveTaskPageIDFromSelectorOrPicker(cmd.Context(), a.db, opts, shortIDMap, cmd.InOrStdin(), cmd.ErrOrStderr())
 			if err != nil {
 				return handleTaskErrors(err, shortIDMap, sa.taskSelector, "")
 			}
@@ -124,7 +129,7 @@ func validateStartFlags(s startArgs, now time.Time, loc *time.Location, canPromp
 func buildTaskSelector(selector string, all bool, shortIDMap map[string]string) (store.TaskSelector, error) {
 	task := store.TaskSelector{All: all}
 	if selector != "" {
-		order, pageID, found := resolveTaskLookupID(selector, shortIDMap)
+		order, pageID, found := resolveTaskLookupID(store.SanitiseID(selector), shortIDMap)
 		if !found {
 			return store.TaskSelector{}, &clierr.Error{Code: clierr.NotFound, Message: fmt.Sprintf("unable to find matching task for selector, %q", selector), Details: map[string]any{"selector": selector}}
 		}
@@ -153,45 +158,4 @@ func executeStartUpdates(ctx context.Context, a *app, s startArgs, startUTC time
 
 	return output.NewStartDoc(mapDBEntry(dbEntry, shortIDMap),
 		nil, nil), nil
-}
-
-// resolveStartTaskPageID either presents the user with a picker form, or tries to match the given task selector to
-// a task pageID
-func resolveStartTaskPageID(ctx context.Context, s *store.Store, args startArgs, shortIDMap map[string]string, stdIn io.Reader, stdErr io.Writer, canPrompt bool) (*string, error) {
-	if args.pickTask {
-		allTasks, err := loadAllTasks(ctx, s, args.allTasks, shortIDMap, "start")
-		if err != nil {
-			return nil, err
-		}
-
-		selectedPageID, err := runPickerForm(ctx, allTasks, stdIn, stdErr)
-		if err != nil {
-			return nil, err
-		}
-		return &selectedPageID, nil
-	}
-
-	selector, err := buildTaskSelector(args.taskSelector, args.allTasks, shortIDMap)
-	if err != nil {
-		return nil, err
-	}
-
-	// if the task fails to resolve with an ambiguous task error, present the user
-	// with a picker to choose between candidates. Only if prompting is allowed
-	taskPageID, err := s.ResolveTask(ctx, selector)
-	var ambigErr *store.AmbiguousTaskError
-	if canPrompt && errors.As(err, &ambigErr) {
-		pickedCandidate, err := runPickerForm(ctx,
-			mapDbTasks(ambigErr.Candidates, shortIDMap, false, nil).Tasks,
-			stdIn,
-			stdErr)
-		if err != nil {
-			return nil, err
-		}
-		taskPageID = &pickedCandidate
-	} else if err != nil {
-		return nil, err
-	}
-
-	return taskPageID, nil
 }

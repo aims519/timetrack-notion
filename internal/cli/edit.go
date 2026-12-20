@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -19,6 +20,10 @@ type editArgs struct {
 	updateDescription bool
 	start             string
 	end               string
+	taskSelector      string
+	taskPageID        *string
+	pickTask          bool
+	allTasks          bool
 }
 
 // newEditCmd builds and returns the tt edit command with associated flags
@@ -37,40 +42,64 @@ func newEditCmd(a *app) *cobra.Command {
 				ea.idPrefix = args[0]
 			}
 
-			if len(ea.idPrefix) < 7 {
-				return &clierr.Error{Code: clierr.Usage, Message: "entry ID prefix cannot be empty and must be at least 7 characters long"}
+			canPrompt := a.canPrompt(cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
+			err := validateEditFlags(cmd, ea, canPrompt)
+			if err != nil {
+				return err
 			}
-
-			// check at least one flag has been provided
-			if !cmd.Flag("description").Changed && !cmd.Flag("start").Changed && !cmd.Flag("end").Changed {
-				return &clierr.Error{Code: clierr.Usage, Message: "at least one change must be provided when editing an entry"}
-			}
-
-			if cmd.Flag("start").Changed && ea.start == "" {
-				return &clierr.Error{Code: clierr.Usage, Message: "a value for --start must be provided"}
-			}
-
-			if cmd.Flag("end").Changed && ea.end == "" {
-				return &clierr.Error{Code: clierr.Usage, Message: "a value for --end must be provided"}
-			}
-
-			ea.updateDescription = cmd.Flag("description").Changed
 
 			shortIDMap, err := buildShortIDMap(cmd.Context(), a.db)
 			if err != nil {
 				return err
 			}
 
+			entry, err := a.db.EntryByIDPrefix(cmd.Context(), store.DefaultContextID, strings.ToLower(ea.idPrefix))
+			if err != nil {
+				return handleTaskErrors(err, shortIDMap, "", ea.idPrefix)
+			}
+
+			// Check if Notion context is connected
+			var warnings []output.Warning
+			if ea.pickTask || ea.taskSelector != "" {
+				err = requireConnectedContext(cmd.Context(), a.db, store.DefaultContextID)
+				if err != nil {
+					return err
+				}
+
+				// Auto refresh tasks if Notion token set
+				if token := os.Getenv("NOTION_TOKEN"); token != "" {
+					warnings, err = autoRefreshTaskCache(cmd.Context(), a, token)
+					if err != nil {
+						return err
+					}
+
+					// rebuild shortIDMap after task refresh
+					shortIDMap, err = buildShortIDMap(cmd.Context(), a.db)
+					if err != nil {
+						return err
+					}
+				}
+
+				opts := taskLookupOptions{
+					allTasks:    ea.allTasks,
+					pick:        ea.pickTask,
+					selector:    ea.taskSelector,
+					commandName: "edit",
+					canPrompt:   canPrompt,
+				}
+				ea.taskPageID, err = resolveTaskPageIDFromSelectorOrPicker(cmd.Context(), a.db, opts, shortIDMap, cmd.InOrStdin(), cmd.ErrOrStderr())
+				if err != nil {
+					return handleTaskErrors(err, shortIDMap, ea.taskSelector, "")
+				}
+			}
+
+			ea.updateDescription = cmd.Flag("description").Changed
+
 			loc, err := timeparse.CurrentLocation()
 			if err != nil {
 				return err
 			}
 			nowLocal := time.Now().In(loc)
-
-			entry, err := a.db.EntryByIDPrefix(cmd.Context(), store.DefaultContextID, strings.ToLower(ea.idPrefix))
-			if err != nil {
-				return handleTaskErrors(err, shortIDMap, "", ea.idPrefix)
-			}
 
 			updatedEntry, err := updateEntry(entry, ea, nowLocal, loc)
 			if err != nil {
@@ -83,7 +112,7 @@ func newEditCmd(a *app) *cobra.Command {
 				return err
 			}
 
-			doc := output.NewEntryDoc(mapDBEntry(result, shortIDMap), nil)
+			doc := output.NewEntryDoc(mapDBEntry(result, shortIDMap), warnings)
 			return output.Write(cmd.OutOrStdout(), cmd.ErrOrStderr(), *a.format, doc, loc)
 		},
 	}
@@ -91,8 +120,46 @@ func newEditCmd(a *app) *cobra.Command {
 	editCmd.Flags().StringVar(&ea.description, "description", "", "update the description of the given entry, tasks that are unattached cannot have a nil description")
 	editCmd.Flags().StringVar(&ea.start, "start", "", "update the start time of the given entry, can be today in HH:MM format or RFC3339 (YYYY-MM-DDTHH:mm:ss)")
 	editCmd.Flags().StringVar(&ea.end, "end", "", "update the end time of a stopped entry, can be today in HH:MM format or RFC3339 (YYYY-MM-DDTHH:mm:ss)")
+	editCmd.Flags().StringVar(&ea.taskSelector, "task", "", "sets the attached task of the entry, select using order number, short ID, or full page ID")
+	editCmd.Flags().BoolVar(&ea.pickTask, "pick", false, "open a picker to choose a task")
+	editCmd.Flags().BoolVar(&ea.allTasks, "all", false, "include tasks already marked 'done'")
 
 	return editCmd
+}
+
+// validateEditFlags validates the provided flags and returns an error in the case of any conflicts
+// or missing information
+func validateEditFlags(cmd *cobra.Command, ea editArgs, canPrompt bool) error {
+	// check at least one flag has been provided
+	if !cmd.Flag("description").Changed && !cmd.Flag("start").Changed && !cmd.Flag("end").Changed && !cmd.Flag("task").Changed && !ea.pickTask {
+		return &clierr.Error{Code: clierr.Usage, Message: "at least one change must be provided when editing an entry (--description, --task/--pick, --start, --end)"}
+	}
+
+	if len(ea.idPrefix) < 7 {
+		return &clierr.Error{Code: clierr.Usage, Message: "entry ID prefix cannot be empty and must be at least 7 characters long"}
+	}
+
+	if ea.taskSelector != "" && ea.pickTask {
+		return &clierr.Error{Code: clierr.Usage, Message: "either --task or --pick can be set, not both"}
+	}
+
+	if ea.pickTask && !canPrompt {
+		return &clierr.Error{Code: clierr.Usage, Message: "--pick is not allowed when prompts are disabled (no terminal or --no-input)"}
+	}
+
+	if cmd.Flag("task").Changed && ea.taskSelector == "" {
+		return &clierr.Error{Code: clierr.Usage, Message: "a selector must be provided with the --task flag"}
+	}
+
+	if cmd.Flag("start").Changed && ea.start == "" {
+		return &clierr.Error{Code: clierr.Usage, Message: "a value for --start must be provided"}
+	}
+
+	if cmd.Flag("end").Changed && ea.end == "" {
+		return &clierr.Error{Code: clierr.Usage, Message: "a value for --end must be provided"}
+	}
+
+	return nil
 }
 
 // updateEntry applies the provided values to a store Entry, and returns a validation error
@@ -131,8 +198,12 @@ func updateEntry(e store.Entry, updates editArgs, nowLocal time.Time, loc *time.
 		return store.Entry{}, &clierr.Error{Code: clierr.InvalidTime, Message: "entry end time cannot be equal to its start time", Details: map[string]any{"input": result.StartUTC}}
 	}
 
-	// description can only be updated to nil if the entry had a task attached
-	if updates.updateDescription && updates.description == "" && e.TaskPageID == nil {
+	if updates.taskPageID != nil {
+		result.TaskPageID = updates.taskPageID
+	}
+
+	// description can only be updated to nil if the entry has a task attached
+	if updates.updateDescription && updates.description == "" && result.TaskPageID == nil {
 		return store.Entry{}, &clierr.Error{Code: clierr.Usage, Message: "entry has no task attached, cannot set its description to NULL"}
 	} else if updates.description == "" && updates.updateDescription {
 		result.Description = nil

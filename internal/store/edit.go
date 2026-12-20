@@ -35,11 +35,12 @@ func (s *Store) EditEntry(ctx context.Context, contextID string, entry Entry, up
 	updated_at = ?7,
 	sync_state = 'pending',
 	sync_error = NULL,
-	sync_error_code = NULL
+	sync_error_code = NULL,
+	task_page_id = ?8
 	WHERE entries.context_id = ?1
 	AND id = ?2
 	AND entries.updated_at = ?6;
-	`, contextID, entry.ID, entry.Description, startUTCStr, endUTCStr, updatedAtLockStr, updatedAtStr)
+	`, contextID, entry.ID, entry.Description, startUTCStr, endUTCStr, updatedAtLockStr, updatedAtStr, entry.TaskPageID)
 	if err != nil {
 		return Entry{}, &clierr.Error{Code: clierr.Internal, Message: "error editing entry", Cause: err}
 	}

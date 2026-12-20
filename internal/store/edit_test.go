@@ -62,6 +62,7 @@ func TestEditEntry_UpdatesEntry(t *testing.T) {
 		syncCode  any
 		edit      func(e *Entry)
 		want      editedEntry // sync columns are checked separately
+		wantTask  string      // task_page_id afterwards, task_b if empty
 	}{
 		{
 			name:      "description",
@@ -84,6 +85,14 @@ func TestEditEntry_UpdatesEntry(t *testing.T) {
 				e.EndUTC = &newEnd
 			},
 			want: editedEntry{start: ToDBString(newStart), end: nullString(ToDBString(newEnd)), description: nullString("writing tests")},
+		},
+		// A new task replaces the old one, and the returned entry has its name
+		{
+			name:      "task",
+			syncState: "synced",
+			edit:      func(e *Entry) { e.TaskPageID = ptr("task_new") },
+			want:      editedEntry{start: start, end: nullString(end), description: nullString("writing tests")},
+			wantTask:  "task_new",
 		},
 		// A running entry stays running when only its start changes
 		{
@@ -122,7 +131,14 @@ func TestEditEntry_UpdatesEntry(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			st := openTestStore(t, filepath.Join(t.TempDir(), "test.db"))
-			insertListTasks(t, st, []listTask{{pageID: "task_b", name: "Task B"}})
+			insertListTasks(t, st, []listTask{
+				{pageID: "task_b", name: "Task B"},
+				{pageID: "task_new", name: "New task"},
+			})
+			wantTask, wantTaskName := "task_b", "Task B"
+			if tc.wantTask != "" {
+				wantTask, wantTaskName = tc.wantTask, "New task"
+			}
 
 			var storedEnd any = end
 			if tc.running {
@@ -166,15 +182,15 @@ func TestEditEntry_UpdatesEntry(t *testing.T) {
 			if got.SyncState != "pending" {
 				t.Errorf("SyncState want %q, got %q", "pending", got.SyncState)
 			}
-			if got.TaskName == nil || *got.TaskName != "Task B" {
-				t.Errorf("TaskName want %q, got %v", "Task B", got.TaskName)
+			if got.TaskName == nil || *got.TaskName != wantTaskName {
+				t.Errorf("TaskName want %q, got %v", wantTaskName, got.TaskName)
 			}
 			if !got.UpdatedAt.Equal(editNow) {
 				t.Errorf("UpdatedAt want %v, got %v", editNow, got.UpdatedAt)
 			}
 
 			want := tc.want
-			want.taskPageID = nullString("task_b")
+			want.taskPageID = nullString(wantTask)
 			want.entryPageID = nullString("page_b")
 			want.syncState = "pending"
 			want.updatedAt = ToDBString(editNow)

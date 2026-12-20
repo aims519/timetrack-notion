@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -58,10 +59,25 @@ func newEditCmd(a *app) *cobra.Command {
 			}
 
 			// Check if Notion context is connected
+			var warnings []output.Warning
 			if ea.pickTask || ea.taskSelector != "" {
 				err = requireConnectedContext(cmd.Context(), a.db, store.DefaultContextID)
 				if err != nil {
 					return err
+				}
+
+				// Auto refresh tasks if Notion token set
+				if token := os.Getenv("NOTION_TOKEN"); token != "" {
+					warnings, err = autoRefreshTaskCache(cmd.Context(), a, token)
+					if err != nil {
+						return err
+					}
+
+					// rebuild shortIDMap after task refresh
+					shortIDMap, err = buildShortIDMap(cmd.Context(), a.db)
+					if err != nil {
+						return err
+					}
 				}
 
 				opts := taskLookupOptions{
@@ -96,7 +112,7 @@ func newEditCmd(a *app) *cobra.Command {
 				return err
 			}
 
-			doc := output.NewEntryDoc(mapDBEntry(result, shortIDMap), nil)
+			doc := output.NewEntryDoc(mapDBEntry(result, shortIDMap), warnings)
 			return output.Write(cmd.OutOrStdout(), cmd.ErrOrStderr(), *a.format, doc, loc)
 		},
 	}

@@ -3,12 +3,15 @@ package cli
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/aims519/timetrack-notion/internal/clierr"
+	"github.com/aims519/timetrack-notion/internal/output"
 	"github.com/aims519/timetrack-notion/internal/store"
 )
 
@@ -203,6 +206,8 @@ func TestRun_Edit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TT_DB", filepath.Join(t.TempDir(), "test.db"))
 			t.Setenv("TT_TIMEZONE", "UTC")
+			// runTT uses the live Notion URL, so no token may reach the auto refresh
+			setNotionToken(t, nil)
 			id := startStoppedEntry(t, "writing tests")
 
 			code, stdout, stderr := runTT(t, "edit", tc.prefix(id),
@@ -244,6 +249,8 @@ func TestRun_Edit(t *testing.T) {
 func TestRun_Edit_DescriptionAtLimit(t *testing.T) {
 	t.Setenv("TT_DB", filepath.Join(t.TempDir(), "test.db"))
 	t.Setenv("TT_TIMEZONE", "UTC")
+	// runTT uses the live Notion URL, so no token may reach the auto refresh
+	setNotionToken(t, nil)
 	id := startStoppedEntry(t, "writing tests")
 	description := strings.Repeat("é", 2000)
 
@@ -308,6 +315,8 @@ func TestRun_Edit_Errors(t *testing.T) {
 			dbPath := filepath.Join(t.TempDir(), "test.db")
 			t.Setenv("TT_DB", dbPath)
 			t.Setenv("TT_TIMEZONE", "UTC")
+			// runTT uses the live Notion URL, so no token may reach the auto refresh
+			setNotionToken(t, nil)
 			id := startStoppedEntry(t, "writing tests")
 			var before time.Time
 			onStore(t, dbPath, func(st *store.Store) {
@@ -396,6 +405,8 @@ func TestRun_Edit_Task(t *testing.T) {
 	}{
 		// Any task selector works, as for attach (§3.1)
 		{name: "full_page_id", args: []string{"--task", attachTaskID}, wantTask: attachTaskID, wantDesc: ptr("writing tests")},
+		// A full page ID may have dashes, as Notion shows it; the stored ID has none (§5)
+		{name: "full_page_id_with_dashes", args: []string{"--task", "55555555-5555-5555-5555-55555e123456"}, wantTask: attachTaskID, wantDesc: ptr("writing tests")},
 		{name: "short_id", args: []string{"--task", "123456"}, wantTask: attachTaskID, wantDesc: ptr("writing tests")},
 		{name: "order_number", args: []string{"--task", "1"}, wantTask: attachTaskID, wantDesc: ptr("writing tests")},
 		{name: "replaces_task", startTask: "1", args: []string{"--task", "2"}, wantTask: editOtherTaskID, wantDesc: ptr("writing tests")},
@@ -403,6 +414,7 @@ func TestRun_Edit_Task(t *testing.T) {
 		{name: "done_task_by_order_number_with_all", args: []string{"--task", "3", "--all"}, wantTask: editDoneTaskID, wantDesc: ptr("writing tests")},
 		// IDs match the whole cache, done tasks included, without --all (§5)
 		{name: "done_task_by_page_id", args: []string{"--task", editDoneTaskID}, wantTask: editDoneTaskID, wantDesc: ptr("writing tests")},
+		{name: "done_task_by_page_id_with_dashes", args: []string{"--task", "77777777-7777-7777-7777-77777e333333"}, wantTask: editDoneTaskID, wantDesc: ptr("writing tests")},
 		{name: "done_task_by_short_id", args: []string{"--task", "333333"}, wantTask: editDoneTaskID, wantDesc: ptr("writing tests")},
 		// The entry has no task, but this edit adds one, so the description can go (§3.2)
 		{name: "clear_description_with_new_task", args: []string{"--task", "1", "--description", ""}, wantTask: attachTaskID},
@@ -413,6 +425,8 @@ func TestRun_Edit_Task(t *testing.T) {
 			dbPath := filepath.Join(t.TempDir(), "test.db")
 			t.Setenv("TT_DB", dbPath)
 			t.Setenv("TT_TIMEZONE", "UTC")
+			// runTT uses the live Notion URL, so no token may reach the auto refresh
+			setNotionToken(t, nil)
 			seedEditTasks(t, dbPath)
 
 			startArgs := []string{"start", "writing tests", "--at", "2026-01-01T09:00:00Z"}
@@ -480,6 +494,8 @@ func TestRun_Edit_TaskErrors(t *testing.T) {
 			dbPath := filepath.Join(t.TempDir(), "test.db")
 			t.Setenv("TT_DB", dbPath)
 			t.Setenv("TT_TIMEZONE", "UTC")
+			// runTT uses the live Notion URL, so no token may reach the auto refresh
+			setNotionToken(t, nil)
 			if tc.connected {
 				seedEditTasks(t, dbPath)
 			}
@@ -549,6 +565,112 @@ func TestRun_Edit_TaskErrors(t *testing.T) {
 					t.Errorf("updated_at want unchanged %v, got %v", before, e.UpdatedAt)
 				}
 			})
+		})
+	}
+}
+
+const editFreshTaskID = "9999999999999999999999999f000001"
+
+// The Notion queries an incremental task refresh makes, for the data sources seedConnectedContext
+// stores
+const (
+	editProjectsQueryPath = "/data_sources/projects-ds/query"
+	editTasksQueryPath    = "/data_sources/tasks-ds/query"
+)
+
+// The task cache seeded by seedEditTasks is weeks old, so --task refreshes it before resolving
+// the selector (§5). A task fetched by the refresh can be chosen at once, and a failed refresh
+// falls back to the cache with a task_cache_stale warning
+func TestRun_Edit_TaskRefresh(t *testing.T) {
+	emptyQuery := notionResponse{http.StatusOK, `{"object": "list", "results": [], "next_cursor": null, "has_more": false}`}
+	freshTaskQuery := notionResponse{http.StatusOK, `{"object": "list", "results": [{
+		"object": "page",
+		"id": "99999999-9999-9999-9999-99999f000001",
+		"created_time": "2026-12-01T09:00:00.000Z",
+		"last_edited_time": "2026-12-01T09:00:00.000Z",
+		"in_trash": false,
+		"properties": {"Task": {"id": "title", "type": "title", "title": [{"type": "text", "plain_text": "Fresh task"}]}}
+	}], "next_cursor": null, "has_more": false}`}
+	badRequest := notionResponse{http.StatusBadRequest, `{"object": "error", "status": 400, "code": "validation_error", "message": "bad request"}`}
+
+	tests := []struct {
+		name         string
+		responses    map[string]notionResponse
+		task         string
+		wantTask     string
+		wantTaskName string
+		wantWarning  bool // a task_cache_stale warning
+	}{
+		// Created in Notion after the last refresh, so only the refresh knows it. A full ID
+		// matches only if the short ID map is built after the refresh
+		{
+			name:         "task_fetched_by_refresh",
+			responses:    map[string]notionResponse{editProjectsQueryPath: emptyQuery, editTasksQueryPath: freshTaskQuery},
+			task:         editFreshTaskID,
+			wantTask:     editFreshTaskID,
+			wantTaskName: "Fresh task",
+		},
+		// The edit still succeeds from the cache, and says the cache may be stale
+		{
+			name:         "refresh_fails",
+			responses:    map[string]notionResponse{editProjectsQueryPath: badRequest, editTasksQueryPath: badRequest},
+			task:         "1",
+			wantTask:     attachTaskID,
+			wantTaskName: "Write tests",
+			wantWarning:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "test.db")
+			t.Setenv("TT_DB", dbPath)
+			t.Setenv("TT_TIMEZONE", "UTC")
+			setNotionToken(t, nil)
+			seedEditTasks(t, dbPath)
+			id := startStoppedEntry(t, "writing tests")
+
+			server, requested := fakeNotion(t, tc.responses)
+			args := []string{"edit", id, "--task", tc.task}
+			code, stdout, stderr := runAgainstNotion(t, dbPath, server.URL, server.Client(), args...)
+			if code != 0 {
+				t.Fatalf("Run(%v) = %d, want 0 (stderr: %q)", args, code, stderr)
+			}
+
+			var got struct {
+				Entry struct {
+					Task *struct {
+						PageID string `json:"page_id"`
+						Name   string `json:"name"`
+					} `json:"task"`
+				} `json:"entry"`
+				Warnings []struct {
+					Code string `json:"code"`
+				} `json:"warnings"`
+			}
+			if err := json.Unmarshal(stdout, &got); err != nil {
+				t.Fatalf("unable to decode edit output %q: %v", stdout, err)
+			}
+			if got.Entry.Task == nil || got.Entry.Task.PageID != tc.wantTask || got.Entry.Task.Name != tc.wantTaskName {
+				t.Errorf("entry.task want %q (%q), got %+v", tc.wantTask, tc.wantTaskName, got.Entry.Task)
+			}
+
+			var codes []string
+			for _, w := range got.Warnings {
+				codes = append(codes, w.Code)
+			}
+			var wantCodes []string
+			if tc.wantWarning {
+				wantCodes = []string{string(output.TaskCacheStale)}
+			}
+			if !slices.Equal(codes, wantCodes) {
+				t.Errorf("warning codes want %v, got %v", wantCodes, codes)
+			}
+
+			// The refresh ran: it's what reached the fake Notion
+			if requestCount(requested(), editProjectsQueryPath) == 0 {
+				t.Errorf("requests %v, want a projects query from the refresh", requested())
+			}
 		})
 	}
 }

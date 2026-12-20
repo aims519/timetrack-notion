@@ -129,7 +129,7 @@ func validateStartFlags(s startArgs, now time.Time, loc *time.Location, canPromp
 func buildTaskSelector(selector string, all bool, shortIDMap map[string]string) (store.TaskSelector, error) {
 	task := store.TaskSelector{All: all}
 	if selector != "" {
-		order, pageID, found := resolveTaskLookupID(selector, shortIDMap)
+		order, pageID, found := resolveTaskLookupID(store.SanitiseID(selector), shortIDMap)
 		if !found {
 			return store.TaskSelector{}, &clierr.Error{Code: clierr.NotFound, Message: fmt.Sprintf("unable to find matching task for selector, %q", selector), Details: map[string]any{"selector": selector}}
 		}

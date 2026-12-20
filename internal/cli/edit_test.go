@@ -287,6 +287,20 @@ func TestRun_Edit_Errors(t *testing.T) {
 		{name: "description_too_long", args: func(id string) []string { return []string{"edit", id, "--description", strings.Repeat("x", 2001)} }, wantExit: 2, wantCode: clierr.Usage},
 		// The entry has no task, so clearing its description would leave it with neither (§3.2)
 		{name: "clear_description_without_task", args: func(id string) []string { return []string{"edit", id, "--description", ""} }, wantExit: 2, wantCode: clierr.Usage},
+		// --pick needs a terminal and no --no-input; in tests stdout and stderr are buffers, never
+		// terminals (§5, §8)
+		// --all only widens --task and --pick, so on its own it changes nothing (§3.2)
+		{name: "all_only", args: func(id string) []string { return []string{"edit", id, "--all"} }, wantExit: 2, wantCode: clierr.Usage},
+		// --pick=false is given but picks nothing, so it changes nothing either; it mustn't
+		// rewrite the entry and reset its sync state
+		{name: "pick_false", args: func(id string) []string { return []string{"edit", id, "--pick=false"} }, wantExit: 2, wantCode: clierr.Usage},
+		{name: "pick_no_terminal", args: func(id string) []string { return []string{"edit", id, "--pick"} }, wantExit: 2, wantCode: clierr.Usage},
+		{name: "pick_no_input", args: func(id string) []string { return []string{"edit", id, "--pick", "--no-input"} }, wantExit: 2, wantCode: clierr.Usage},
+		// --pick and --task are mutually exclusive (§5)
+		{name: "pick_and_task", args: func(id string) []string { return []string{"edit", id, "--pick", "--task", "1"} }, wantExit: 2, wantCode: clierr.Usage},
+		{name: "pick_and_task_with_description", args: func(id string) []string {
+			return []string{"edit", id, "--task", "1", "--pick", "--description", "reviewing"}
+		}, wantExit: 2, wantCode: clierr.Usage},
 	}
 
 	for _, tc := range tests {
@@ -348,10 +362,13 @@ func TestRun_Edit_Errors(t *testing.T) {
 	}
 }
 
-const editOtherTaskID = "7777777777777777777777777f654321"
+const (
+	editOtherTaskID = "7777777777777777777777777f654321"
+	editDoneTaskID  = "7777777777777777777777777e333333"
+)
 
 // seedEditTasks connects the context and caches two open tasks: attachTaskID with order 1
-// (short ID 123456) and editOtherTaskID with order 2
+// (short ID 123456) and editOtherTaskID with order 2, and editDoneTaskID, done, with order 3
 func seedEditTasks(t *testing.T, dbPath string) {
 	t.Helper()
 
@@ -361,6 +378,7 @@ func seedEditTasks(t *testing.T, dbPath string) {
 		tasks := []store.Task{
 			{ContextID: store.DefaultContextID, PageID: attachTaskID, Name: "Write tests", SortOrder: ptr(1.0), LastEditedTime: edited},
 			{ContextID: store.DefaultContextID, PageID: editOtherTaskID, Name: "Review", SortOrder: ptr(2.0), LastEditedTime: edited},
+			{ContextID: store.DefaultContextID, PageID: editDoneTaskID, Name: "Ship it", SortOrder: ptr(3.0), Done: true, LastEditedTime: edited},
 		}
 		if _, err := st.RefreshTasks(t.Context(), tasks, edited, true); err != nil {
 			t.Fatalf("RefreshTasks(): %v", err)
@@ -381,6 +399,11 @@ func TestRun_Edit_Task(t *testing.T) {
 		{name: "short_id", args: []string{"--task", "123456"}, wantTask: attachTaskID, wantDesc: ptr("writing tests")},
 		{name: "order_number", args: []string{"--task", "1"}, wantTask: attachTaskID, wantDesc: ptr("writing tests")},
 		{name: "replaces_task", startTask: "1", args: []string{"--task", "2"}, wantTask: editOtherTaskID, wantDesc: ptr("writing tests")},
+		// --all adds done tasks to order numbers, as for start (§3.2, §5)
+		{name: "done_task_by_order_number_with_all", args: []string{"--task", "3", "--all"}, wantTask: editDoneTaskID, wantDesc: ptr("writing tests")},
+		// IDs match the whole cache, done tasks included, without --all (§5)
+		{name: "done_task_by_page_id", args: []string{"--task", editDoneTaskID}, wantTask: editDoneTaskID, wantDesc: ptr("writing tests")},
+		{name: "done_task_by_short_id", args: []string{"--task", "333333"}, wantTask: editDoneTaskID, wantDesc: ptr("writing tests")},
 		// The entry has no task, but this edit adds one, so the description can go (§3.2)
 		{name: "clear_description_with_new_task", args: []string{"--task", "1", "--description", ""}, wantTask: attachTaskID},
 	}
@@ -445,6 +468,8 @@ func TestRun_Edit_TaskErrors(t *testing.T) {
 		{name: "local_only", task: "1", wantExit: 5, wantCode: clierr.NotInitialised},
 		// The selector is reported as typed (§8)
 		{name: "not_found", connected: true, task: "99", wantExit: 3, wantCode: clierr.NotFound, wantSelector: "99"},
+		// Without --all, order numbers cover only open tasks (§5)
+		{name: "done_task_without_all", connected: true, task: "3", wantExit: 3, wantCode: clierr.NotFound, wantSelector: "3"},
 		{name: "ambiguous_order", connected: true, sharedOrder: true, task: "1", wantExit: 3, wantCode: clierr.AmbiguousSelector, wantSelector: "1"},
 		// An empty selector changes nothing, so it's refused like an empty --start or --end
 		{name: "empty_task", connected: true, task: "", wantExit: 2, wantCode: clierr.Usage},
